@@ -237,7 +237,7 @@ const directReads = { get: ref => ref.get() };
 export async function previewOfflineInvoice(input) {
   const { lines, placeOfSupply } = parseOfflineInput(input, { customerRequired: false });
   const [settings, entries] = await Promise.all([getSettings(), readProductsBySku(directReads, lines)]);
-  validateOrderable(entries);
+  validateOrderable(entries, { enforceMinQty: false });
   const pos = placeOfSupply || "";
   const tax = taxContext(settings, pos);
   const { lines: priced, ...totals } = computeTotals(buildItems(entries, { admin: true }), tax, { roundOff: settings.roundOff });
@@ -276,8 +276,8 @@ export async function createOfflineInvoice(input, admin) {
     if (upsert) await upsert.read();
     const replaced = replacesId ? await tx.get(invoices().doc(replacesId)) : null;
 
-    // ---- validation
-    validateOrderable(entries);
+    // ---- validation (no MOQ: offline sales may be any positive quantity)
+    validateOrderable(entries, { enforceMinQty: false });
     if (replaced && (!replaced.exists || replaced.get("source") !== "offline" || replaced.get("status") !== "cancelled")) {
       throw conflict("Only a cancelled offline invoice can be replaced.");
     }

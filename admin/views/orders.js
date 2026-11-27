@@ -90,9 +90,12 @@ async function renderList(el, ctx) {
    LINE EDITOR (new orders and pending orders)
 ========================================================= */
 
-export function lineEditor(container, products, initial, { onChange } = {}) {
+// `ignoreMinQty`: offline invoices sell any quantity, so new lines start at 1
+// and the "min N" hint is hidden.
+export function lineEditor(container, products, initial, { onChange, ignoreMinQty = false } = {}) {
   const lines = initial.map(l => ({ ...l }));
   const bySku = new Map(products.map(p => [p.sku, p]));
+  const startQty = p => (ignoreMinQty ? 1 : p.minQty || 1);
 
   const draw = () => {
     container.innerHTML = `
@@ -102,7 +105,7 @@ export function lineEditor(container, products, initial, { onChange } = {}) {
         return `
           <div class="line-edit" data-i="${i}">
             <div style="min-width:0"><strong style="display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(p?.name || l.name || l.sku)}</strong>
-              <span class="muted small">${esc(l.sku)}${p ? ` · ${p.trackStock ? `${p.availableQty} available` : "stock not counted"} · catalogue ${p.effectivePrice === null ? "price on request" : money(p.effectivePrice)}` : ""}${p && p.minQty > 1 ? ` · min ${p.minQty}` : ""}</span></div>
+              <span class="muted small">${esc(l.sku)}${p ? ` · ${p.trackStock ? `${p.availableQty} available` : "stock not counted"} · catalogue ${p.effectivePrice === null ? "price on request" : money(p.effectivePrice)}` : ""}${p && p.minQty > 1 && !ignoreMinQty ? ` · min ${p.minQty}` : ""}</span></div>
             <input class="input" type="number" min="1" step="1" value="${l.qty}" data-k="qty" aria-label="Quantity for ${esc(l.sku)}">
             <input class="input" inputmode="decimal" value="${esc(l.priceText ?? toRupeesInput(l.unitPrice))}" placeholder="${p?.effectivePrice !== null && p?.effectivePrice !== undefined ? toRupeesInput(p.effectivePrice) : "Required"}" data-k="price" aria-label="Unit price for ${esc(l.sku)}">
             <select class="select" data-k="gst" aria-label="GST rate for ${esc(l.sku)}"><option value="">Default</option>${GST_RATES.map(r => `<option value="${r}" ${String(l.gstRate ?? "") === String(r) ? "selected" : ""}>${r}%</option>`).join("")}</select>
@@ -128,8 +131,8 @@ export function lineEditor(container, products, initial, { onChange } = {}) {
       if (!pick) return;
       const p = bySku.get(pick.dataset.pick);
       const existing = lines.find(l => l.sku === p.sku);
-      if (existing) existing.qty += p.minQty || 1;
-      else lines.push({ sku: p.sku, qty: p.minQty || 1, unitPrice: null, gstRate: null });
+      if (existing) existing.qty += startQty(p);
+      else lines.push({ sku: p.sku, qty: startQty(p), unitPrice: null, gstRate: null });
       draw();
       onChange?.();
       container.querySelector("#picker-q").focus();

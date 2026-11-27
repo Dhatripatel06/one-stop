@@ -80,12 +80,14 @@ export async function readProductsBySku(tx, lines) {
   });
 }
 
-export function validateOrderable(entries) {
+// `enforceMinQty: false` is for offline (walk-in) invoices, where the admin may
+// sell any positive quantity. Website and admin orders keep the product MOQ.
+export function validateOrderable(entries, { enforceMinQty = true } = {}) {
   const problems = [];
   for (const { data, line } of entries) {
     if (data.status !== "active") problems.push(`${data.sku} is not currently offered.`);
     else if (!isOrderable(data)) problems.push(`${data.sku} is ${availabilityOf(data) === "coming_soon" ? "coming soon" : "out of stock"}.`);
-    else if (line.qty < (data.minQty || 1)) problems.push(`${data.sku} has a minimum order of ${data.minQty} ${data.unit || "pcs"}.`);
+    else if (enforceMinQty && line.qty < (data.minQty || 1)) problems.push(`${data.sku} has a minimum order of ${data.minQty} ${data.unit || "pcs"}.`);
   }
   if (problems.length) throw badRequest(problems.join(" "), { problems });
   assertAvailable(entries.map(entry => ({ data: entry.data, qty: entry.line.qty })));

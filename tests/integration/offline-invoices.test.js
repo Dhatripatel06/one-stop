@@ -34,6 +34,12 @@ before(async () => {
   assert.equal(untracked.status, 200, JSON.stringify(untracked.data));
   const unpriced = await owner.post("/admin/products", { sku: "OFF_003", name: "Price On Request Item", categoryId: "bottles" });
   assert.equal(unpriced.status, 200, JSON.stringify(unpriced.data));
+  // Minimum order of 10 for website orders; offline invoices ignore it.
+  const moq = await owner.post("/admin/products", { sku: "OFF_004", name: "Bulk Cap", categoryId: "bottles", price: 1000, minQty: 10 });
+  assert.equal(moq.status, 200, JSON.stringify(moq.data));
+  ids.moq = moq.data.id;
+  const moqStock = await owner.post(`/admin/products/${ids.moq}/stock`, { type: "initial", qty: 30, reason: "Opening count" });
+  assert.equal(moqStock.status, 200, JSON.stringify(moqStock.data));
 });
 
 after(async () => {
@@ -146,6 +152,28 @@ describe("offline invoices: create", () => {
     const after = (await db().collection("invoices").count().get()).data().count;
     assert.equal(after, before);
     assert.equal(await stockOf(ids.tracked), 8);
+  });
+
+  test("the product minimum order quantity does not apply to offline invoices", async () => {
+    const preview = await owner.post("/admin/offline-invoices/preview", { items: [{ sku: "OFF_004", qty: 1 }] });
+    assert.equal(preview.status, 200, JSON.stringify(preview.data));
+    assert.equal(preview.data.totals.grandTotal, 1000);
+
+    for (const [qty, left] of [[1, 29], [5, 24], [12, 12]]) {
+      const res = await owner.post("/admin/offline-invoices", { requestId: rid(), customer: { name: `MOQ ${qty}` }, items: [{ sku: "OFF_004", qty }] });
+      assert.equal(res.status, 200, JSON.stringify(res.data));
+      assert.equal(res.data.lines[0].qty, qty);
+      assert.equal(res.data.totals.subtotal, qty * 1000);
+      assert.equal(res.data.totals.grandTotal, qty * 1000);
+      assert.deepEqual(res.data.stockDeducted, [{ productId: ids.moq, sku: "OFF_004", qty }]);
+      assert.equal(await stockOf(ids.moq), left, "stock still deducted");
+    }
+
+    for (const qty of [0, -3, "abc", ""]) {
+      const res = await owner.post("/admin/offline-invoices", { requestId: rid(), customer: { name: "Bad" }, items: [{ sku: "OFF_004", qty }] });
+      assert.equal(res.status, 400, `qty ${JSON.stringify(qty)} is refused`);
+    }
+    assert.equal(await stockOf(ids.moq), 12);
   });
 
   test("an unpriced product can be billed once the owner enters a price", async () => {

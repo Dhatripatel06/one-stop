@@ -246,7 +246,7 @@ async function renderNew(el, ctx) {
   let timer;
   const schedule = () => { clearTimeout(timer); timer = setTimeout(refresh, 300); };
 
-  const editor = lineEditor(el.querySelector("#lines"), products, initialLines, { onChange: schedule });
+  const editor = lineEditor(el.querySelector("#lines"), products, initialLines, { onChange: schedule, ignoreMinQty: true });
   f["customer.stateCode"].addEventListener("change", schedule);
   if (initialLines.length) refresh();
 
