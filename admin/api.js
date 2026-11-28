@@ -51,7 +51,7 @@ export const api = {
   post: (path, body = {}) => request(path, { method: "POST", body }),
   patch: (path, body = {}) => request(path, { method: "PATCH", body }),
   put: (path, body = {}) => request(path, { method: "PUT", body }),
-  del: path => request(path, { method: "DELETE" }),
+  del: (path, body) => request(path, { method: "DELETE", ...(body !== undefined ? { body } : {}) }),
   async blob(path) {
     const response = await request(path, { raw: true });
     return response.blob();

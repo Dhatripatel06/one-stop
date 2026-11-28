@@ -80,7 +80,7 @@ export function client(base, token) {
     post: (path, body = {}) => call("POST", path, body),
     patch: (path, body = {}) => call("PATCH", path, body),
     put: (path, body = {}) => call("PUT", path, body),
-    del: path => call("DELETE", path)
+    del: (path, body) => call("DELETE", path, body)
   };
 }
 

@@ -227,6 +227,7 @@ async function renderEditor(el, ctx, id) {
                 <select class="select" id="f-categoryId" name="categoryId">
                   <option value="">Select a category</option>
                   ${tops.map(c => `<option value="${esc(c.id)}" ${p.categoryId === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
+                  ${p.categoryId && !tops.some(c => c.id === p.categoryId) ? `<option value="${esc(p.categoryId)}" selected>${esc(p.categoryName || p.categoryId)} (Archived)</option>` : ""}
                   <option value="__new">+ Create new category…</option>
                 </select>
                 <span class="error" data-for="categoryId"></span>

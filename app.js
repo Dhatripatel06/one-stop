@@ -62,7 +62,7 @@ function matches(product, query) {
 
 function visibleProducts() {
   let list = state.products.filter(product => {
-    if (state.category !== "all" && product.categoryId !== state.category) return false;
+    if (state.category !== "all" && product.categoryId !== state.category && product.subcategoryId !== state.category) return false;
     if (state.availability === "available" && !product.orderable) return false;
     if (state.availability === "coming_soon" && product.availability !== "coming_soon") return false;
     if (state.availability === "out_of_stock" && product.availability !== "out_of_stock") return false;

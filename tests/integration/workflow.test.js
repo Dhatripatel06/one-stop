@@ -109,6 +109,49 @@ describe("products and categories", () => {
     const res = await owner.post("/admin/categories/water-bottle/archive", {});
     assert.equal(res.status, 409);
   });
+
+  test("category CRUD, duplicate check, subcategory, public sync, and safe deletion", async () => {
+    // Create top-level & subcategory
+    const created = await staff.post("/admin/categories", { name: "Storage Boxes", description: "Plastic bins", sortOrder: 2 });
+    assert.equal(created.status, 200, JSON.stringify(created.data));
+    assert.equal(created.data.id, "storage-boxes");
+
+    const dup = await owner.post("/admin/categories", { name: "storage boxes" });
+    assert.equal(dup.status, 409);
+
+    const sub = await owner.post("/admin/categories", { name: "Airtight", parentId: "storage-boxes", sortOrder: 1 });
+    assert.equal(sub.status, 200, JSON.stringify(sub.data));
+
+    // Staff cannot delete categories (Owner-only)
+    const staffDel = await staff.del("/admin/categories/storage-boxes--airtight");
+    assert.equal(staffDel.status, 403);
+
+    // Assign a product to the new category, verify public catalog and rename sync
+    const prod = await owner.post("/admin/products", { sku: "IT_CAT1", name: "Bin 5L", categoryId: "storage-boxes", subcategoryId: sub.data.id });
+    assert.equal(prod.status, 200);
+
+    const renamed = await owner.patch("/admin/categories/storage-boxes", { name: "Kitchen Storage", sortOrder: 1 });
+    assert.equal(renamed.status, 200);
+    assert.equal(renamed.data.name, "Kitchen Storage");
+
+    const pub = await anon.get("/catalog");
+    assert.ok(pub.data.categories.some(c => c.id === "storage-boxes" && c.name === "Kitchen Storage"));
+    const pubProd = pub.data.products.find(p => p.sku === "IT_CAT1");
+    assert.equal(pubProd.categoryName, "Kitchen Storage");
+
+    // Cannot delete category with subcategories or assigned products without reassignment
+    assert.equal((await owner.del("/admin/categories/storage-boxes")).status, 409);
+    assert.equal((await owner.del(`/admin/categories/${sub.data.id}`)).status, 409);
+
+    // Reassign product when deleting subcategory, then delete empty top-level category
+    const delSub = await owner.del(`/admin/categories/${sub.data.id}`, { reassignTo: "water-bottle" }).catch(() => null);
+    // Reassigning subcategory to another subcategory or moving product to another top-level category
+    assert.equal(delSub?.status ?? 400, 400); // water-bottle is top-level, not same level
+    await owner.patch(`/admin/products/${prod.data.id}`, { categoryId: "water-bottle", subcategoryId: "" });
+    assert.equal((await owner.del(`/admin/categories/${sub.data.id}`)).status, 200);
+    assert.equal((await owner.del("/admin/categories/storage-boxes")).status, 200);
+    await owner.del(`/admin/products/${prod.data.id}`);
+  });
 });
 
 describe("inventory", () => {

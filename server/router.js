@@ -168,6 +168,7 @@ add("POST", "/admin/categories/reorder", ({ body, admin }) => categories.reorder
 add("PATCH", "/admin/categories/:id", ({ params, body, admin }) => categories.updateCategory(params.id, body, admin), A);
 add("POST", "/admin/categories/:id/archive", ({ params, body, admin }) => categories.archiveCategory(params.id, body, admin), A);
 add("POST", "/admin/categories/:id/restore", ({ params, admin }) => categories.restoreCategory(params.id, admin), A);
+add("DELETE", "/admin/categories/:id", ({ params, body, admin }) => categories.deleteCategory(params.id, body, admin), OWNER);
 
 // Product images: Cloudinary, uploaded by the browser with a server signature.
 add("POST", "/admin/images/signature", ({ body }) => imageAssets.uploadSignature(body), A);
