@@ -495,3 +495,43 @@ export async function transitionOrder(id, input, admin) {
 
   return getOrder(id);
 }
+
+export async function deleteOrder(id, admin) {
+  const actor = actorOf(admin);
+  const ref = orders().doc(id);
+
+  await db().runTransaction(async tx => {
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw notFound("Order not found.");
+    const order = { id, ...snap.data() };
+
+    const itemSnaps = await tx.get(ref.collection("items"));
+    const items = itemSnaps.docs.map(doc => ({ ref: doc.ref, ...doc.data() }));
+
+    const invoice = order.invoiceId ? await tx.get(db().collection("invoices").doc(order.invoiceId)) : null;
+    if (invoice?.exists && invoice.get("status") !== "cancelled") {
+      throw conflict(`Invoice ${invoice.get("invoiceNo")} is active for this order. Cancel the invoice first.`);
+    }
+
+    const reservedItems = items.filter(item => item.reservedQty > 0);
+    const productSnaps = reservedItems.length
+      ? await Promise.all(reservedItems.map(item => tx.get(db().collection("products").doc(item.productId))))
+      : [];
+
+    const entries = [];
+    reservedItems.forEach((item, i) => {
+      if (productSnaps[i].exists) {
+        entries.push({ ref: productSnaps[i].ref, data: productSnaps[i].data(), reserved: item.reservedQty, item });
+      }
+    });
+    if (entries.length) {
+      releaseInTx(tx, entries, order, actor, `Order ${order.orderNo} deleted`);
+    }
+
+    itemSnaps.docs.forEach(doc => tx.delete(doc.ref));
+    tx.delete(ref);
+    tx.set(auditRef(), auditEntry(actor, "order.delete", "order", id, { orderNo: order.orderNo, status: order.status }));
+  });
+
+  return { deleted: true };
+}

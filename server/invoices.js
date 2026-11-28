@@ -591,3 +591,15 @@ export function verifyShareLink(id, exp, sig) {
   const given = Buffer.from(String(sig));
   return expected.length === given.length && crypto.timingSafeEqual(expected, given);
 }
+
+export async function deleteInvoice(id, admin) {
+  const ref = invoices().doc(id);
+  const snap = await ref.get();
+  if (!snap.exists) throw notFound("Invoice not found.");
+  if (snap.get("status") !== "cancelled") {
+    throw conflict("Cancel this invoice before deleting it.");
+  }
+  await ref.delete();
+  await auditRef().set(auditEntry(actorOf(admin), "invoice.delete", "invoice", id, { invoiceNo: snap.get("invoiceNo") }));
+  return { deleted: true };
+}

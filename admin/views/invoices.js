@@ -247,6 +247,7 @@ export async function renderDetail(el, ctx, id, { back = "invoices", backLabel =
       <div class="page-actions no-print">
         <button class="btn btn-outline" type="button" id="pdf-btn">${icons.download}Download PDF</button>
         <button class="btn btn-outline" type="button" id="print-btn">${icons.print}Print</button>
+        ${!active && ctx.admin?.role === "owner" ? '<button class="btn btn-danger" type="button" id="del-inv-btn">Delete invoice</button>' : ""}
       </div>
     </div>
 
@@ -437,5 +438,20 @@ export async function renderDetail(el, ctx, id, { back = "invoices", backLabel =
     if (reason === false) return;
     try { await api.post(`/admin/invoices/${encodeURIComponent(inv.id)}/cancel`, { reason }); toast("Invoice cancelled."); reload(); }
     catch (error) { toastError(error); }
+  });
+
+  el.querySelector("#del-inv-btn")?.addEventListener("click", async () => {
+    const ok = await confirmDialog({
+      title: `Delete cancelled invoice ${inv.invoiceNo}?`,
+      message: "This permanently removes the cancelled invoice record and cannot be undone.",
+      confirmText: "Delete permanently",
+      danger: true
+    });
+    if (!ok) return;
+    try {
+      await api.del(`/admin/invoices/${encodeURIComponent(inv.id)}`);
+      toast("Cancelled invoice deleted.", "success");
+      ctx.navigate(back);
+    } catch (error) { toastError(error); }
   });
 }

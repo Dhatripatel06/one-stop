@@ -7,7 +7,7 @@
 
 import { db, FieldValue } from "./firebase.js";
 import { Validator } from "./validate.js";
-import { badRequest, notFound } from "./http.js";
+import { badRequest, conflict, notFound } from "./http.js";
 import { auditEntry, auditRef } from "./audit.js";
 import { actorOf } from "./auth.js";
 import { GSTIN_PATTERN, isValidPhone, normalizePhone } from "../shared/constants.js";
@@ -127,6 +127,32 @@ export async function getCustomer(id) {
   };
 }
 
+export async function createCustomer(input, admin) {
+  const customer = parseCustomer(input, { phoneRequired: true });
+  const id = customerIdForPhone(customer.phone);
+  const ref = customers().doc(id);
+  const actor = actorOf(admin);
+
+  await db().runTransaction(async tx => {
+    const snap = await tx.get(ref);
+    if (snap.exists) {
+      throw conflict("A customer with this phone number already exists.", { fields: { phone: "This phone number is already registered." } });
+    }
+    const now = FieldValue.serverTimestamp();
+    tx.set(ref, {
+      ...customer,
+      orderCount: 0,
+      totalBilled: 0,
+      totalPaid: 0,
+      createdAt: now,
+      updatedAt: now
+    });
+    tx.set(auditRef(), auditEntry(actor, "customer.create", "customer", id, { name: customer.name, phone: customer.phone }));
+  });
+
+  return view(await ref.get());
+}
+
 export async function updateCustomer(id, input, admin) {
   const ref = customers().doc(id);
   const snap = await ref.get();
@@ -136,4 +162,16 @@ export async function updateCustomer(id, input, admin) {
   await ref.update({ ...customer, updatedAt: FieldValue.serverTimestamp() });
   await auditRef().set(auditEntry(actorOf(admin), "customer.update", "customer", id, { fields: Object.keys(customer) }));
   return getCustomer(id);
+}
+
+export async function deleteCustomer(id, admin) {
+  const ref = customers().doc(id);
+  const snap = await ref.get();
+  if (!snap.exists) throw notFound("Customer not found.");
+  await ref.delete();
+  await auditRef().set(auditEntry(actorOf(admin), "customer.delete", "customer", id, {
+    name: snap.get("name"),
+    phone: snap.get("phone")
+  }));
+  return { deleted: true };
 }

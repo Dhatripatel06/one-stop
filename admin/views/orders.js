@@ -326,6 +326,7 @@ async function renderDetail(el, ctx, id) {
       <div><a href="#/orders" class="muted small">← Orders</a><h1>Order ${esc(order.orderNo)}</h1><p>${orderBadge(order.status)} · ${order.source === "web" ? "Website order" : "Created by admin"} · ${date(order.createdAt, true)}</p></div>
       <div class="page-actions" id="actions">
         ${(ORDER_TRANSITIONS[order.status] || []).map(s => `<button class="btn ${NEXT_ACTIONS[s][1]}" type="button" data-status="${s}">${NEXT_ACTIONS[s][0]}</button>`).join("")}
+        ${ctx.admin?.role === "owner" ? `<button class="btn btn-danger" type="button" id="delete-order-btn" ${activeInvoice ? 'disabled title="Cancel the active invoice first"' : ""}>Delete order</button>` : ""}
       </div>
     </div>
 
@@ -472,6 +473,23 @@ async function renderDetail(el, ctx, id) {
 
   /* ---- invoice preview & issue ---- */
   el.querySelector("#preview-invoice")?.addEventListener("click", () => openInvoicePreview(order, ctx));
+
+  /* ---- delete ---- */
+  el.querySelector("#delete-order-btn")?.addEventListener("click", async () => {
+    const ok = await confirmDialog({
+      title: `Delete order ${order.orderNo}?`,
+      message: `${order.stockReserved ? "Any reserved stock for this order will be released. " : ""}This permanently deletes the order and cannot be undone.`,
+      confirmText: "Delete permanently",
+      danger: true
+    });
+    if (!ok) return;
+    try {
+      await api.del(`/admin/orders/${encodeURIComponent(order.id)}`);
+      toast("Order deleted.", "success");
+      refreshPendingCount();
+      ctx.navigate("orders");
+    } catch (error) { toastError(error); }
+  });
 }
 
 async function openInvoicePreview(order, ctx) {

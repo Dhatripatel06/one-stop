@@ -185,6 +185,7 @@ add("POST", "/admin/orders", ({ body, admin }) => orders.createAdminOrder(body, 
 add("GET", "/admin/orders/:id", ({ params }) => orders.getOrder(params.id), A);
 add("PATCH", "/admin/orders/:id", ({ params, body, admin }) => orders.updatePendingOrder(params.id, body, admin), A);
 add("POST", "/admin/orders/:id/status", ({ params, body, admin }) => orders.transitionOrder(params.id, body, admin), A);
+add("DELETE", "/admin/orders/:id", ({ params, admin }) => orders.deleteOrder(params.id, admin), OWNER);
 add("POST", "/admin/orders/:id/invoice-preview", ({ params, body }) => invoices.previewInvoice(params.id, body), A);
 add("POST", "/admin/orders/:id/invoice", ({ params, body, admin }) => invoices.issueInvoice(params.id, body, admin), A);
 
@@ -201,6 +202,7 @@ add("GET", "/admin/invoices", ({ query }) => invoices.listInvoices({
   limit: query.get("limit"), before: query.get("before") || undefined
 }), A);
 add("GET", "/admin/invoices/:id", ({ params }) => invoices.getInvoice(params.id), A);
+add("DELETE", "/admin/invoices/:id", ({ params, admin }) => invoices.deleteInvoice(params.id, admin), OWNER);
 add("GET", "/admin/invoices/:id/pdf", async ({ params, res }) => {
   const { invoice, buffer } = await invoicePdf(params.id);
   sendPdf(res, buffer, pdfName(invoice));
@@ -215,8 +217,10 @@ add("POST", "/admin/invoices/:id/share-events", ({ params, body, admin }) => inv
 add("POST", "/admin/payments/:id/void", ({ params, body, admin }) => invoices.voidPayment(params.id, body, admin), OWNER);
 
 add("GET", "/admin/customers", ({ query }) => customers.listCustomers({ q: query.get("q") || "" }), A);
+add("POST", "/admin/customers", ({ body, admin }) => customers.createCustomer(body, admin), A);
 add("GET", "/admin/customers/:id", ({ params }) => customers.getCustomer(params.id), A);
 add("PATCH", "/admin/customers/:id", ({ params, body, admin }) => customers.updateCustomer(params.id, body, admin), A);
+add("DELETE", "/admin/customers/:id", ({ params, admin }) => customers.deleteCustomer(params.id, admin), OWNER);
 
 add("GET", "/admin/settings", () => settings.getSettings(), A);
 add("PUT", "/admin/settings", ({ body, admin }) => settings.updateSettings(body, admin), OWNER);
