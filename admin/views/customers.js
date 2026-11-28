@@ -63,6 +63,7 @@ async function renderList(el, ctx) {
     <div class="toolbar"><input class="input grow" type="search" id="q" placeholder="Search name, business, phone, email or GSTIN" aria-label="Search customers"></div>
     <section class="card"><div id="rows"></div></section>`;
 
+  const isOwner = ctx.admin?.role === "owner";
   const draw = () => {
     const query = q.toLowerCase();
     const digits = q.replace(/\D/g, "");
@@ -71,7 +72,7 @@ async function renderList(el, ctx) {
       (digits.length >= 3 && c.phone.includes(digits)));
     el.querySelector("#rows").innerHTML = list.length ? `
       <div class="table-wrap"><table class="table responsive">
-        <thead><tr><th>Customer</th><th>Phone</th><th class="right">Orders</th><th class="right">Billed</th><th class="right">Outstanding</th><th>Last order</th></tr></thead>
+        <thead><tr><th>Customer</th><th>Phone</th><th class="right">Orders</th><th class="right">Billed</th><th class="right">Outstanding</th><th>Last order</th><th class="right">Actions</th></tr></thead>
         <tbody>${list.map(c => `
           <tr class="clickable" data-id="${esc(c.id)}">
             <td class="cell-main"><a class="name" href="#/customers/${esc(c.id)}">${esc(c.name)}</a>${c.business ? `<div class="muted small">${esc(c.business)}</div>` : ""}</td>
@@ -80,6 +81,10 @@ async function renderList(el, ctx) {
             <td data-label="Billed" class="right num">${money(c.totalBilled || 0)}</td>
             <td data-label="Outstanding" class="right num">${c.outstanding > 0 ? `<span class="badge amber">${money(c.outstanding)}</span>` : money(0)}</td>
             <td data-label="Last order" class="nowrap">${date(c.lastOrderAt)}</td>
+            <td data-label="Actions" class="right"><div style="display:inline-flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+              <a class="btn btn-outline btn-sm" href="#/customers/${esc(c.id)}">View</a>
+              ${isOwner ? `<button class="btn btn-danger btn-sm" type="button" data-delete-cust="${esc(c.id)}">Delete</button>` : ""}
+            </div></td>
           </tr>`).join("")}
         </tbody></table></div>` : '<div class="empty"><h3>No customers found</h3><p>Add a customer or place an order to create one.</p></div>';
   };
@@ -94,9 +99,27 @@ async function renderList(el, ctx) {
       }
     });
   });
-  el.querySelector("#rows").addEventListener("click", e => {
+  el.querySelector("#rows").addEventListener("click", async e => {
+    const delBtn = e.target.closest("[data-delete-cust]");
+    if (delBtn) {
+      const c = customers.find(x => x.id === delBtn.dataset.deleteCust);
+      if (!c) return;
+      const ok = await confirmDialog({
+        title: `Delete customer “${c.name}”?`,
+        message: "Historical orders and invoices keep their own customer details and will not be altered. This cannot be undone.",
+        confirmText: "Delete permanently",
+        danger: true
+      });
+      if (!ok) return;
+      try {
+        await api.del(`/admin/customers/${encodeURIComponent(c.id)}`);
+        toast("Customer deleted.", "success");
+        renderList(el, ctx);
+      } catch (error) { toastError(error); }
+      return;
+    }
     const row = e.target.closest("tr[data-id]");
-    if (row && !e.target.closest("a")) ctx.navigate(`customers/${row.dataset.id}`);
+    if (row && !e.target.closest("a, button")) ctx.navigate(`customers/${row.dataset.id}`);
   });
   draw();
 }

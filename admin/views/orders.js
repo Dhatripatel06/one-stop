@@ -58,10 +58,11 @@ async function renderList(el, ctx) {
     }
   };
 
+  const isOwner = ctx.admin?.role === "owner";
   const draw = next => {
     el.querySelector("#rows").innerHTML = items.length ? `
       <div class="table-wrap"><table class="table responsive">
-        <thead><tr><th>Order</th><th>Customer</th><th>Items</th><th class="right">Total</th><th>Status</th><th>Invoice</th><th>Date</th></tr></thead>
+        <thead><tr><th>Order</th><th>Customer</th><th>Items</th><th class="right">Total</th><th>Status</th><th>Invoice</th><th>Date</th><th class="right">Actions</th></tr></thead>
         <tbody>${items.map(o => `
           <tr class="clickable" data-id="${esc(o.id)}">
             <td class="cell-main"><a class="name" href="#/orders/${esc(o.id)}">${esc(o.orderNo)}</a> <span class="muted small">${o.source === "web" ? "Website" : "Admin"}</span></td>
@@ -71,6 +72,10 @@ async function renderList(el, ctx) {
             <td data-label="Status">${orderBadge(o.status)}</td>
             <td data-label="Invoice">${o.invoiceNo ? esc(o.invoiceNo) : '<span class="muted">—</span>'}</td>
             <td data-label="Date" class="nowrap">${date(o.createdAt, true)}</td>
+            <td data-label="Actions" class="right"><div style="display:inline-flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+              <a class="btn btn-outline btn-sm" href="#/orders/${esc(o.id)}">${o.status === "pending" ? "Edit" : "View"}</a>
+              ${isOwner ? `<button class="btn btn-danger btn-sm" type="button" data-delete-order="${esc(o.id)}">Delete</button>` : ""}
+            </div></td>
           </tr>`).join("")}
         </tbody></table></div>` : `<div class="empty"><h3>No orders found</h3><p>${q || status ? "Try a different search or status." : "Orders from the website and orders you create appear here."}</p></div>`;
     const more = el.querySelector("#more");
@@ -79,9 +84,28 @@ async function renderList(el, ctx) {
     el.querySelector("#load-more")?.addEventListener("click", e => { setBusy(e.currentTarget, true); load(next); });
   };
 
-  el.querySelector("#rows").addEventListener("click", e => {
+  el.querySelector("#rows").addEventListener("click", async e => {
+    const delBtn = e.target.closest("[data-delete-order]");
+    if (delBtn) {
+      const o = items.find(x => x.id === delBtn.dataset.deleteOrder);
+      if (!o) return;
+      const ok = await confirmDialog({
+        title: `Delete order ${o.orderNo}?`,
+        message: "Any reserved stock for this order will be released. This permanently deletes the order and cannot be undone.",
+        confirmText: "Delete permanently",
+        danger: true
+      });
+      if (!ok) return;
+      try {
+        await api.del(`/admin/orders/${encodeURIComponent(o.id)}`);
+        toast("Order deleted.", "success");
+        refreshPendingCount();
+        renderList(el, ctx);
+      } catch (error) { toastError(error); }
+      return;
+    }
     const row = e.target.closest("tr[data-id]");
-    if (row && !e.target.closest("a")) ctx.navigate(`orders/${row.dataset.id}`);
+    if (row && !e.target.closest("a, button")) ctx.navigate(`orders/${row.dataset.id}`);
   });
   load();
 }

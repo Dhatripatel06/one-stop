@@ -133,6 +133,7 @@ async function renderList(el, ctx) {
   el.querySelector("#pay").addEventListener("change", e => ctx.navigate(`invoices?${new URLSearchParams(e.target.value ? { paymentStatus: e.target.value } : {})}`));
   el.querySelector("#search-form").addEventListener("submit", e => { e.preventDefault(); ctx.navigate(`invoices?${new URLSearchParams({ q: e.target.elements.q.value.trim() })}`); });
 
+  const isOwner = ctx.admin?.role === "owner";
   const items = [];
   const load = async before => {
     try {
@@ -141,7 +142,7 @@ async function renderList(el, ctx) {
       items.push(...data.items);
       el.querySelector("#rows").innerHTML = items.length ? `
         <div class="table-wrap"><table class="table responsive">
-          <thead><tr><th>Invoice</th><th>Customer</th><th>Order</th><th class="right">Total</th><th class="right">Balance</th><th>Payment</th><th>Date</th></tr></thead>
+          <thead><tr><th>Invoice</th><th>Customer</th><th>Order</th><th class="right">Total</th><th class="right">Balance</th><th>Payment</th><th>Date</th><th class="right">Actions</th></tr></thead>
           <tbody>${items.map(i => `
             <tr class="clickable" data-id="${esc(i.id)}">
               <td class="cell-main"><a class="name" href="#/invoices/${esc(i.id)}">${esc(i.invoiceNo)}</a>${i.status === "cancelled" ? ' <span class="badge red">Cancelled</span>' : ""}</td>
@@ -151,6 +152,10 @@ async function renderList(el, ctx) {
               <td data-label="Balance" class="right num">${i.status === "cancelled" ? "—" : money(i.balanceDue)}</td>
               <td data-label="Payment">${i.status === "cancelled" ? "—" : paymentBadge(i.paymentStatus)}</td>
               <td data-label="Date" class="nowrap">${date(i.issuedAt)}</td>
+              <td data-label="Actions" class="right"><div style="display:inline-flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
+                <a class="btn btn-outline btn-sm" href="#/invoices/${esc(i.id)}">View</a>
+                ${isOwner && i.status === "cancelled" ? `<button class="btn btn-danger btn-sm" type="button" data-delete-inv="${esc(i.id)}">Delete</button>` : ""}
+              </div></td>
             </tr>`).join("")}
           </tbody></table></div>` : `<div class="empty"><h3>No invoices found</h3><p>Invoices are issued from a confirmed order, or directly under <a href="#/offline-invoices">Offline Invoices</a>.</p></div>`;
       const more = el.querySelector("#more");
@@ -161,9 +166,27 @@ async function renderList(el, ctx) {
       el.querySelector("#rows").innerHTML = errorState(error, () => render(el, ctx));
     }
   };
-  el.querySelector("#rows").addEventListener("click", e => {
+  el.querySelector("#rows").addEventListener("click", async e => {
+    const delBtn = e.target.closest("[data-delete-inv]");
+    if (delBtn) {
+      const inv = items.find(x => x.id === delBtn.dataset.deleteInv);
+      if (!inv) return;
+      const ok = await confirmDialog({
+        title: `Delete cancelled invoice ${inv.invoiceNo}?`,
+        message: "This permanently removes the cancelled invoice record and cannot be undone.",
+        confirmText: "Delete permanently",
+        danger: true
+      });
+      if (!ok) return;
+      try {
+        await api.del(`/admin/invoices/${encodeURIComponent(inv.id)}`);
+        toast("Cancelled invoice deleted.", "success");
+        renderList(el, ctx);
+      } catch (error) { toastError(error); }
+      return;
+    }
     const row = e.target.closest("tr[data-id]");
-    if (row && !e.target.closest("a")) ctx.navigate(`invoices/${row.dataset.id}`);
+    if (row && !e.target.closest("a, button")) ctx.navigate(`invoices/${row.dataset.id}`);
   });
   load();
 }
