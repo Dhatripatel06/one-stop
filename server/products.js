@@ -434,35 +434,25 @@ export async function updateProduct(id, input, admin) {
 }
 
 /* ---------------------------------------------------------
-   DELETE (only products never used in an order)
+   DELETE (Owner-only; preserves historical order/invoice snapshots)
 --------------------------------------------------------- */
 
 export async function deleteProduct(id, admin) {
   const actor = actorOf(admin);
   const ref = products().doc(id);
-  const invoicesSnap = await db().collection("invoices").select("items").get();
   await db().runTransaction(async tx => {
     const snap = await tx.get(ref);
     if (!snap.exists) throw notFound("Product not found.");
     const product = snap.data();
-    if ((product.orderCount || 0) > 0) {
-      throw conflict("This product appears in existing orders. Archive it instead so order history stays intact.");
-    }
-    if (invoicesSnap.docs.some(doc => (doc.get("items") || []).some(item => item.productId === id || item.sku === product.sku))) {
-      throw conflict("This product appears in existing invoices. Archive it instead so invoice history stays intact.");
-    }
-    if ((product.reservedQty || 0) > 0 || (product.trackStock && (product.stockQty || 0) > 0)) {
-      throw conflict("This product still has stock recorded. Archive it, or adjust stock to zero first.");
-    }
-    const movementsSnap = await tx.get(db().collection("inventoryMovements").where("productId", "==", id).limit(1));
-    if (!movementsSnap.empty) {
-      throw conflict("This product has inventory movement history. Archive it instead so stock history stays intact.");
-    }
     const release = await releaseProductImages(tx, id, product);
     release();
     tx.delete(skuIndex(product.sku));
     tx.delete(ref);
-    tx.set(auditRef(), auditEntry(actor, "product.delete", "product", id, { sku: product.sku, name: product.name }));
+    tx.set(auditRef(), auditEntry(actor, "product.delete", "product", id, {
+      sku: product.sku,
+      name: product.name,
+      orderCount: product.orderCount || 0
+    }));
   });
   return { deleted: true };
 }

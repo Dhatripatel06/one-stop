@@ -127,7 +127,7 @@ async function renderList(el, ctx) {
       ${p.status === "archived"
         ? `<button class="btn btn-outline btn-sm" type="button" data-restore="${esc(p.id)}">Restore</button>`
         : `<button class="btn btn-outline btn-sm" type="button" data-archive="${esc(p.id)}">Archive</button>`}
-      ${isOwner ? `<button class="btn btn-danger btn-sm" type="button" data-delete="${esc(p.id)}" ${p.orderCount || (p.trackStock && p.stockQty > 0) ? 'disabled title="Used in orders or has stock — archive instead"' : ""}>Delete</button>` : ""}`;
+      ${isOwner ? `<button class="btn btn-danger btn-sm" type="button" data-delete="${esc(p.id)}">Delete</button>` : ""}`;
     const body = state.view === "grid" ? `
       <div class="product-tiles">${slice.map(p => `
         <article class="ptile" data-id="${esc(p.id)}">
@@ -202,7 +202,13 @@ async function renderList(el, ctx) {
     if (delBtn) {
       const p = products.find(x => x.id === delBtn.dataset.delete);
       if (!p) return;
-      const typed = await confirmDialog({ title: "Delete product permanently?", message: `This cannot be undone. Type <strong>${esc(p.sku)}</strong> to confirm.`, confirmText: "Delete", danger: true, input: { label: "SKU", required: true } });
+      const typed = await confirmDialog({
+        title: "Delete product permanently?",
+        message: `${p.orderCount ? `This product appears in ${p.orderCount} order(s). ` : ""}Historical order and invoice records will be preserved. This cannot be undone. Type <strong>${esc(p.sku)}</strong> to confirm.`,
+        confirmText: "Delete",
+        danger: true,
+        input: { label: "SKU", required: true }
+      });
       if (typed === false) return;
       if (typed.toUpperCase() !== p.sku) return toast("SKU did not match. Product not deleted.", "error");
       try { await api.del(`/admin/products/${encodeURIComponent(p.id)}`); toast("Product deleted."); renderList(el, ctx); }
@@ -362,8 +368,8 @@ async function renderEditor(el, ctx, id) {
               ${product.status === "archived"
                 ? '<button class="btn btn-outline btn-block" type="button" id="restore-btn">Restore product</button>'
                 : '<button class="btn btn-outline btn-block" type="button" id="archive-btn">Archive product</button>'}
-              ${ctx.admin?.role === "owner" ? `<button class="btn btn-danger btn-block" type="button" id="delete-btn" ${product.orderCount || (product.trackStock && product.stockQty > 0) ? 'disabled title="Used in orders or has stock — archive instead"' : ""}>Delete permanently</button>` : ""}
-              ${product.orderCount ? '<span class="muted small">This product appears in orders, so it can only be archived.</span>' : ""}` : ""}
+              ${ctx.admin?.role === "owner" ? '<button class="btn btn-danger btn-block" type="button" id="delete-btn">Delete permanently</button>' : ""}
+              ${product.orderCount ? `<span class="muted small">This product appears in ${product.orderCount} order(s). Deleting it preserves historical orders and invoices.</span>` : ""}` : ""}
           </div>
         </div>
       </div>
@@ -669,7 +675,13 @@ async function renderEditor(el, ctx, id) {
     catch (error) { toastError(error); }
   });
   el.querySelector("#delete-btn")?.addEventListener("click", async () => {
-    const typed = await confirmDialog({ title: "Delete product permanently?", message: `This cannot be undone. Type <strong>${esc(product.sku)}</strong> to confirm.`, confirmText: "Delete", danger: true, input: { label: "SKU", required: true } });
+    const typed = await confirmDialog({
+      title: "Delete product permanently?",
+      message: `${product.orderCount ? `This product appears in ${product.orderCount} order(s). ` : ""}Historical order and invoice records will be preserved. This cannot be undone. Type <strong>${esc(product.sku)}</strong> to confirm.`,
+      confirmText: "Delete",
+      danger: true,
+      input: { label: "SKU", required: true }
+    });
     if (typed === false) return;
     if (typed.toUpperCase() !== product.sku) return toast("SKU did not match. Product not deleted.", "error");
     try { await api.del(`/admin/products/${encodeURIComponent(product.id)}`); toast("Product deleted."); ctx.navigate("products"); }

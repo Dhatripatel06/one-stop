@@ -155,7 +155,7 @@ describe("products and categories", () => {
     assert.equal((await owner.del(`/admin/products/${prod.data.id}`)).status, 200);
   });
 
-  test("product create with openingStock records movement and blocks unsafe deletion", async () => {
+  test("product create with openingStock records movement and owner can delete", async () => {
     const res = await owner.post("/admin/products", {
       sku: "IT_STOCK1",
       name: "Opening Stock Item",
@@ -166,10 +166,8 @@ describe("products and categories", () => {
     assert.equal(res.status, 200, JSON.stringify(res.data));
     assert.equal(res.data.trackStock, true);
     assert.equal(res.data.stockQty, 12);
-    // Cannot delete while stock / movement history exists
-    assert.equal((await owner.del(`/admin/products/${res.data.id}`)).status, 409);
-    // Archive instead
-    assert.equal((await owner.patch(`/admin/products/${res.data.id}`, { status: "archived" })).status, 200);
+    assert.equal((await staff.del(`/admin/products/${res.data.id}`)).status, 403);
+    assert.equal((await owner.del(`/admin/products/${res.data.id}`)).status, 200);
   });
 });
 
@@ -355,9 +353,9 @@ describe("stock reservation, overselling and cancellation", () => {
     assert.deepEqual(forOrder.map(m => m.type).sort(), ["deduct", "reserve"]);
   });
 
-  test("products used in orders can be archived but not deleted", async () => {
-    const res = await owner.del(`/admin/products/${ids.p1}`);
-    assert.equal(res.status, 409);
+  test("staff cannot delete products used in orders", async () => {
+    const res = await staff.del(`/admin/products/${ids.p1}`);
+    assert.equal(res.status, 403);
   });
 });
 
