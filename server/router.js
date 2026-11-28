@@ -155,7 +155,7 @@ add("GET", "/admin/products/export.csv", async ({ res }) => {
 add("POST", "/admin/products/import", ({ body, admin }) => csv.importProductsCsv(body, admin), A);
 add("GET", "/admin/products/:id", ({ params }) => products.getAdminProduct(params.id), A);
 add("PATCH", "/admin/products/:id", ({ params, body, admin }) => products.updateProduct(params.id, body, admin), A);
-add("DELETE", "/admin/products/:id", ({ params, admin }) => products.deleteProduct(params.id, admin), A);
+add("DELETE", "/admin/products/:id", ({ params, admin }) => products.deleteProduct(params.id, admin), OWNER);
 add("POST", "/admin/products/:id/stock", ({ params, body, admin }) => inventory.adjustStock(params.id, body, admin), A);
 
 add("GET", "/admin/inventory/movements", ({ query }) => inventory.listMovements({

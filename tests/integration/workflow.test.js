@@ -150,7 +150,26 @@ describe("products and categories", () => {
     await owner.patch(`/admin/products/${prod.data.id}`, { categoryId: "water-bottle", subcategoryId: "" });
     assert.equal((await owner.del(`/admin/categories/${sub.data.id}`)).status, 200);
     assert.equal((await owner.del("/admin/categories/storage-boxes")).status, 200);
-    await owner.del(`/admin/products/${prod.data.id}`);
+    // Staff cannot permanently delete a product (Owner-only)
+    assert.equal((await staff.del(`/admin/products/${prod.data.id}`)).status, 403);
+    assert.equal((await owner.del(`/admin/products/${prod.data.id}`)).status, 200);
+  });
+
+  test("product create with openingStock records movement and blocks unsafe deletion", async () => {
+    const res = await owner.post("/admin/products", {
+      sku: "IT_STOCK1",
+      name: "Opening Stock Item",
+      categoryId: "water-bottle",
+      price: 10000,
+      openingStock: 12
+    });
+    assert.equal(res.status, 200, JSON.stringify(res.data));
+    assert.equal(res.data.trackStock, true);
+    assert.equal(res.data.stockQty, 12);
+    // Cannot delete while stock / movement history exists
+    assert.equal((await owner.del(`/admin/products/${res.data.id}`)).status, 409);
+    // Archive instead
+    assert.equal((await owner.patch(`/admin/products/${res.data.id}`, { status: "archived" })).status, 200);
   });
 });
 

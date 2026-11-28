@@ -6,6 +6,7 @@ import {
   icons, money, openModal, productStatusBadge, selectField, setBusy, showFormErrors, toRupeesInput, toast, toastError
 } from "../ui.js";
 import { GST_RATES } from "../../shared/pricing.js";
+import { SKU_PATTERN, normalizeSku } from "../../shared/constants.js";
 
 const PAGE_SIZE = 25;
 const VIEW_KEY = "oss.admin.productsView";
@@ -34,12 +35,14 @@ async function renderList(el, ctx) {
   const state = {
     q: ctx.query.get("q") || "",
     category: ctx.query.get("category") || "",
+    subcategory: ctx.query.get("subcategory") || "",
     status: ctx.query.get("status") || "",
     filter: ctx.query.get("filter") || "",
     sort: ctx.query.get("sort") || "sku",
     page: 1,
     view: (() => { try { return localStorage.getItem(VIEW_KEY) || "grid"; } catch { return "grid"; } })()
   };
+  const isOwner = ctx.admin?.role === "owner";
   const topCategories = categories.filter(c => !c.parentId);
 
   el.innerHTML = `
@@ -54,6 +57,7 @@ async function renderList(el, ctx) {
     <div class="toolbar">
       <input class="input grow" type="search" id="q" placeholder="Search by name, SKU or category" value="${esc(state.q)}" aria-label="Search products">
       <select class="select" id="category" style="width:auto" aria-label="Category"><option value="">All categories</option>${topCategories.map(c => `<option value="${esc(c.id)}" ${state.category === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}</select>
+      <select class="select" id="subcategory" style="width:auto" aria-label="Subcategory" hidden></select>
       <select class="select" id="status" style="width:auto" aria-label="Status">
         <option value="">All statuses</option><option value="active">Active</option><option value="inactive">Hidden</option><option value="archived">Archived</option>
       </select>
@@ -70,6 +74,14 @@ async function renderList(el, ctx) {
     </div>
     <section class="card"><div id="list"></div></section>`;
 
+  const subFilter = el.querySelector("#subcategory");
+  const syncSubFilter = () => {
+    const subs = state.category ? categories.filter(c => c.parentId === state.category) : [];
+    subFilter.innerHTML = `<option value="">All subcategories</option>${subs.map(s => `<option value="${esc(s.id)}" ${state.subcategory === s.id ? "selected" : ""}>${esc(s.name)}</option>`).join("")}`;
+    subFilter.hidden = subs.length === 0;
+    if (subs.length === 0) state.subcategory = "";
+  };
+  syncSubFilter();
   ["status", "filter", "sort"].forEach(key => { el.querySelector(`#${key}`).value = state[key]; });
 
   const filtered = () => {
@@ -77,6 +89,7 @@ async function renderList(el, ctx) {
     let list = products.filter(p => {
       if (q && !`${p.sku} ${p.name} ${p.categoryName} ${p.subcategoryName || ""}`.toLowerCase().includes(q)) return false;
       if (state.category && p.categoryId !== state.category) return false;
+      if (state.subcategory && p.subcategoryId !== state.subcategory) return false;
       if (state.status && p.status !== state.status) return false;
       const photoProblem = p.imageStatus === "missing" || p.imageStatus === "none";
       if (state.filter === "review" && !p.needsReview.length && !photoProblem) return false;
@@ -108,6 +121,13 @@ async function renderList(el, ctx) {
     }
     el.querySelectorAll("[data-view]").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.view === state.view)));
     const flags = p => `${p.imageStatus === "missing" ? '<span class="badge red">Photo file missing</span>' : p.imageStatus === "none" ? '<span class="badge amber">No photo</span>' : ""}${p.needsReview.length ? `<span class="badge amber">Review: ${esc(p.needsReview.map(r => r.field).join(", "))}</span>` : ""}`;
+    const rowActions = p => `
+      ${p.status === "active" ? `<a class="btn btn-ghost btn-sm" href="product.html?sku=${encodeURIComponent(p.sku)}" target="_blank" rel="noopener">View</a>` : ""}
+      <a class="btn btn-outline btn-sm" href="#/products/${esc(p.id)}">Edit</a>
+      ${p.status === "archived"
+        ? `<button class="btn btn-outline btn-sm" type="button" data-restore="${esc(p.id)}">Restore</button>`
+        : `<button class="btn btn-outline btn-sm" type="button" data-archive="${esc(p.id)}">Archive</button>`}
+      ${isOwner ? `<button class="btn btn-danger btn-sm" type="button" data-delete="${esc(p.id)}" ${p.orderCount || (p.trackStock && p.stockQty > 0) ? 'disabled title="Used in orders or has stock — archive instead"' : ""}>Delete</button>` : ""}`;
     const body = state.view === "grid" ? `
       <div class="product-tiles">${slice.map(p => `
         <article class="ptile" data-id="${esc(p.id)}">
@@ -122,13 +142,15 @@ async function renderList(el, ctx) {
             <dl class="ptile-facts">
               <div><dt>Price</dt><dd class="num">${p.effectivePrice === null ? '<span class="muted">On request</span>' : money(p.effectivePrice)}</dd></div>
               <div><dt>Stock</dt><dd class="num">${p.trackStock ? `${p.availableQty}${p.reservedQty ? ` <span class="muted small">(${p.reservedQty} reserved)</span>` : ""}` : '<span class="muted">Not counted</span>'}</dd></div>
+              <div><dt>MOQ</dt><dd class="num">${p.minQty || 1} ${esc(p.unit || "pcs")}</dd></div>
             </dl>
             <div class="ptile-badges">${availabilityBadge(p.availability)}${flags(p)}</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">${rowActions(p)}</div>
           </div>
         </article>`).join("")}
       </div>` : `
       <div class="table-wrap"><table class="table responsive">
-        <thead><tr><th>Product</th><th>Category</th><th class="right">Price</th><th class="right">Stock</th><th>Availability</th><th>Status</th></tr></thead>
+        <thead><tr><th>Product</th><th>Category</th><th class="right">Price</th><th class="right">MOQ</th><th class="right">Stock</th><th>Availability</th><th>Status</th><th class="right">Actions</th></tr></thead>
         <tbody>${slice.map(p => `
           <tr class="clickable" data-id="${esc(p.id)}">
             <td class="cell-main"><div class="cell-product">
@@ -137,9 +159,11 @@ async function renderList(el, ctx) {
             </div></td>
             <td data-label="Category">${esc(p.categoryName)}${p.subcategoryName ? `<div class="muted small">${esc(p.subcategoryName)}</div>` : ""}</td>
             <td data-label="Price" class="right num">${p.effectivePrice === null ? '<span class="muted">On request</span>' : money(p.effectivePrice)}${p.salePrice !== null && p.salePrice !== undefined ? `<div class="muted small"><s>${money(p.price)}</s></div>` : ""}</td>
+            <td data-label="MOQ" class="right num">${p.minQty || 1} ${esc(p.unit || "pcs")}</td>
             <td data-label="Stock" class="right num">${p.trackStock ? `${p.availableQty}${p.reservedQty ? `<div class="muted small">${p.reservedQty} reserved</div>` : ""}` : '<span class="muted">Not counted</span>'}</td>
             <td data-label="Availability">${availabilityBadge(p.availability)}</td>
             <td data-label="Status">${productStatusBadge(p.status)}${p.featured ? ' <span class="badge gold">Featured</span>' : ""}</td>
+            <td data-label="Actions" class="right"><div style="display:inline-flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">${rowActions(p)}</div></td>
           </tr>`).join("")}
         </tbody></table></div>`;
     box.innerHTML = `${body}
@@ -153,12 +177,40 @@ async function renderList(el, ctx) {
   };
 
   el.querySelector("#q").addEventListener("input", e => { state.q = e.target.value; state.page = 1; draw(); });
-  ["category", "status", "filter", "sort"].forEach(key => el.querySelector(`#${key}`).addEventListener("change", e => { state[key] = e.target.value; state.page = 1; draw(); }));
-  el.querySelector("#list").addEventListener("click", e => {
+  el.querySelector("#category").addEventListener("change", e => { state.category = e.target.value; state.subcategory = ""; state.page = 1; syncSubFilter(); draw(); });
+  ["subcategory", "status", "filter", "sort"].forEach(key => el.querySelector(`#${key}`).addEventListener("change", e => { state[key] = e.target.value; state.page = 1; draw(); }));
+  el.querySelector("#list").addEventListener("click", async e => {
     const pager = e.target.closest("[data-page]");
     if (pager) { state.page += Number(pager.dataset.page); draw(); el.scrollIntoView(); return; }
+    const archBtn = e.target.closest("[data-archive]");
+    if (archBtn) {
+      const p = products.find(x => x.id === archBtn.dataset.archive);
+      if (!p) return;
+      const ok = await confirmDialog({ title: "Archive product?", message: `${esc(p.name)} will be hidden from the website. Order and stock history is kept.`, confirmText: "Archive" });
+      if (!ok) return;
+      try { await api.patch(`/admin/products/${encodeURIComponent(p.id)}`, { status: "archived" }); toast("Product archived."); renderList(el, ctx); }
+      catch (error) { toastError(error); }
+      return;
+    }
+    const restoreBtn = e.target.closest("[data-restore]");
+    if (restoreBtn) {
+      try { await api.patch(`/admin/products/${encodeURIComponent(restoreBtn.dataset.restore)}`, { status: "inactive" }); toast("Product restored as hidden."); renderList(el, ctx); }
+      catch (error) { toastError(error); }
+      return;
+    }
+    const delBtn = e.target.closest("[data-delete]");
+    if (delBtn) {
+      const p = products.find(x => x.id === delBtn.dataset.delete);
+      if (!p) return;
+      const typed = await confirmDialog({ title: "Delete product permanently?", message: `This cannot be undone. Type <strong>${esc(p.sku)}</strong> to confirm.`, confirmText: "Delete", danger: true, input: { label: "SKU", required: true } });
+      if (typed === false) return;
+      if (typed.toUpperCase() !== p.sku) return toast("SKU did not match. Product not deleted.", "error");
+      try { await api.del(`/admin/products/${encodeURIComponent(p.id)}`); toast("Product deleted."); renderList(el, ctx); }
+      catch (error) { toastError(error); }
+      return;
+    }
     const row = e.target.closest("[data-id]");
-    if (row && !e.target.closest("a")) ctx.navigate(`products/${row.dataset.id}`);
+    if (row && !e.target.closest("a, button")) ctx.navigate(`products/${row.dataset.id}`);
   });
   el.querySelector(".view-toggle").addEventListener("click", e => {
     const button = e.target.closest("[data-view]");
@@ -296,6 +348,7 @@ async function renderEditor(el, ctx, id) {
               ${selectField({ name: "status", label: "Publication", value: p.status, options: [["active", "Active — shown on website"], ["inactive", "Hidden from website"], ...(product ? [["archived", "Archived"]] : [])], full: true })}
               ${selectField({ name: "manualStatus", label: p.trackStock ? "When out of stock, show" : "Stock status", value: p.manualStatus, options: p.trackStock ? [["out_of_stock", "Out of stock"], ["coming_soon", "Coming soon"]] : [["in_stock", "In stock"], ["coming_soon", "Coming soon"], ["out_of_stock", "Out of stock"]], full: true, hint: p.trackStock ? "Availability is calculated from stock." : "Used until you record an initial stock count in Inventory." })}
               ${field({ name: "lowStockThreshold", label: "Low-stock alert at", value: p.lowStockThreshold ?? "", type: "number", attrs: 'min="0" step="1"', full: true })}
+              ${!product ? field({ name: "openingStock", label: "Opening stock quantity", value: "", type: "number", attrs: 'min="0" step="1" placeholder="Leave blank if not counted"', full: true, hint: "Optional. Records an initial stock count in Inventory." }) : ""}
               <label class="check full"><input type="checkbox" name="featured" ${p.featured ? "checked" : ""}> Feature on the homepage</label>
               ${field({ name: "sortOrder", label: "Display order", value: p.sortOrder === 9999 ? "" : p.sortOrder ?? "", type: "number", attrs: 'min="0" step="1"', full: true, hint: "Lower numbers appear first." })}
             </div>
@@ -309,7 +362,7 @@ async function renderEditor(el, ctx, id) {
               ${product.status === "archived"
                 ? '<button class="btn btn-outline btn-block" type="button" id="restore-btn">Restore product</button>'
                 : '<button class="btn btn-outline btn-block" type="button" id="archive-btn">Archive product</button>'}
-              <button class="btn btn-danger btn-block" type="button" id="delete-btn" ${product.orderCount ? 'disabled title="Used in orders — archive instead"' : ""}>Delete permanently</button>
+              ${ctx.admin?.role === "owner" ? `<button class="btn btn-danger btn-block" type="button" id="delete-btn" ${product.orderCount || (product.trackStock && product.stockQty > 0) ? 'disabled title="Used in orders or has stock — archive instead"' : ""}>Delete permanently</button>` : ""}
               ${product.orderCount ? '<span class="muted small">This product appears in orders, so it can only be archived.</span>' : ""}` : ""}
           </div>
         </div>
@@ -347,6 +400,7 @@ async function renderEditor(el, ctx, id) {
       status: f.status.value,
       manualStatus: f.manualStatus.value,
       lowStockThreshold: f.lowStockThreshold.value,
+      ...(!product && f.openingStock ? { openingStock: f.openingStock.value.trim() === "" ? null : f.openingStock.value.trim() } : {}),
       featured: f.featured.checked,
       sortOrder: f.sortOrder.value,
       images: [...images],
@@ -542,8 +596,25 @@ async function renderEditor(el, ctx, id) {
     }
     const isNewCategory = f.categoryId.value === "__new";
     const all = collect();
-    if (isNewCategory && !all.newCategoryName.trim()) {
-      showFormErrors(form, { details: { fields: { newCategoryName: "Enter the new category name." } } });
+    const fieldErrors = {};
+    if (!all.name) fieldErrors.name = "Product name is required.";
+    if (all.sku && !SKU_PATTERN.test(normalizeSku(all.sku))) {
+      fieldErrors.sku = "SKU must start with a letter/number and use only letters, numbers, _ or - (min 2 chars).";
+    }
+    if (!isNewCategory && !all.categoryId) fieldErrors.categoryId = "Choose a category or create a new one.";
+    if (isNewCategory && !all.newCategoryName.trim()) fieldErrors.newCategoryName = "Enter the new category name.";
+    const minQtyNum = Number(all.minQty);
+    if (!Number.isInteger(minQtyNum) || minQtyNum < 1) fieldErrors.minQty = "Minimum order quantity must be at least 1.";
+    if (!product && all.openingStock !== null && all.openingStock !== undefined) {
+      const stockNum = Number(all.openingStock);
+      if (!Number.isInteger(stockNum) || stockNum < 0) fieldErrors.openingStock = "Opening stock must be 0 or a whole number.";
+    }
+    if (salePrice !== null && salePrice !== undefined) {
+      if (price === null || price === undefined) fieldErrors.salePrice = "Set the regular price before a discounted price.";
+      else if (salePrice >= price) fieldErrors.salePrice = "Discounted price must be lower than the regular price.";
+    }
+    if (Object.keys(fieldErrors).length) {
+      showFormErrors(form, { details: { fields: fieldErrors } });
       return;
     }
 

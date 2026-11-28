@@ -43,6 +43,21 @@ function movementDoc(product, productId, change) {
   };
 }
 
+export function recordInitialStockInTx(tx, productRef, product, qty, actor, reason = "Opening stock") {
+  const movementRef = movements().doc();
+  tx.set(movementRef, movementDoc(product, productRef.id, {
+    type: "initial",
+    qtyChange: qty,
+    stockBefore: 0,
+    stockAfter: qty,
+    reservedBefore: 0,
+    reservedAfter: 0,
+    reason,
+    actor
+  }));
+  return movementRef.id;
+}
+
 /* ---------------------------------------------------------
    MANUAL ADJUSTMENTS
 --------------------------------------------------------- */

@@ -16,6 +16,7 @@ import { actorOf } from "./auth.js";
 import { GST_RATES, effectiveUnitPrice } from "../shared/pricing.js";
 import { MANUAL_STATUSES, PRODUCT_STATUSES, SKU_PATTERN, normalizeSku } from "../shared/constants.js";
 import { categoryIdFor, prepareCategoryInTx } from "./categories.js";
+import { recordInitialStockInTx } from "./inventory.js";
 
 const products = () => db().collection("products");
 const skuIndex = sku => db().collection("skuIndex").doc(sku);
@@ -195,6 +196,7 @@ export function parseProductInput(input, { partial = false } = {}) {
   if (want("gstRate")) out.gstRate = v.number("gstRate", { allowed: GST_RATES, label: "GST rate" });
 
   if (want("minQty")) out.minQty = v.int("minQty", { min: 1, max: 100000, label: "Minimum order quantity" }) ?? 1;
+  if (!partial && want("openingStock")) out.openingStock = v.int("openingStock", { min: 0, max: 10000000, nullable: true, label: "Opening stock quantity" });
   if (want("lowStockThreshold")) out.lowStockThreshold = v.int("lowStockThreshold", { min: 0, max: 1000000, nullable: true, label: "Low-stock threshold" });
   if (want("manualStatus")) out.manualStatus = v.oneOf("manualStatus", MANUAL_STATUSES, { fallback: "in_stock" });
   if (want("status")) out.status = v.oneOf("status", PRODUCT_STATUSES, { fallback: "active" });
@@ -281,6 +283,9 @@ async function resolveCategories(tx, fields, newCategoryName, actor) {
       if (!snap.exists || (parent && snap.get("parentId") !== parent)) {
         throw badRequest("Subcategory does not belong to the selected category.", { fields: { subcategoryId: "Choose a subcategory of the selected category." } });
       }
+      if (snap.get("archived")) {
+        throw badRequest("This subcategory is archived.", { fields: { subcategoryId: "This subcategory is archived." } });
+      }
       result.subcategoryId = snap.id;
       result.subcategoryName = snap.get("name");
     }
@@ -314,17 +319,19 @@ export async function createProduct(input, admin) {
     const resolved = await resolveProductImages(tx, ref.id, fields.images || [], {});
     writes.push(resolved.write);
 
+    const { openingStock, ...productFields } = fields;
+    const hasOpeningStock = openingStock !== null && openingStock !== undefined;
     const product = {
       description: "", unit: "pcs", hsn: "", price: null, salePrice: null, gstRate: null,
       minQty: 1, lowStockThreshold: null, manualStatus: "in_stock", status: "active",
       featured: false, sortOrder: 9999, specs: [], images: [],
-      ...fields,
+      ...productFields,
       ...category,
       images: resolved.images,
       imageAssets: resolved.imageAssets,
       sku,
-      trackStock: false,
-      stockQty: 0,
+      trackStock: hasOpeningStock,
+      stockQty: hasOpeningStock ? openingStock : 0,
       reservedQty: 0,
       orderCount: 0,
       needsReview: [],
@@ -337,6 +344,9 @@ export async function createProduct(input, admin) {
     writes.forEach(write => write());
     tx.set(skuIndex(sku), { productId: ref.id });
     tx.set(ref, product);
+    if (hasOpeningStock) {
+      recordInitialStockInTx(tx, ref, { sku, name: product.name }, openingStock, actor, "Opening stock");
+    }
     tx.set(auditRef(), auditEntry(actor, "product.create", "product", ref.id, { sku, name: product.name }));
   });
 
@@ -430,6 +440,7 @@ export async function updateProduct(id, input, admin) {
 export async function deleteProduct(id, admin) {
   const actor = actorOf(admin);
   const ref = products().doc(id);
+  const invoicesSnap = await db().collection("invoices").select("items").get();
   await db().runTransaction(async tx => {
     const snap = await tx.get(ref);
     if (!snap.exists) throw notFound("Product not found.");
@@ -437,8 +448,15 @@ export async function deleteProduct(id, admin) {
     if ((product.orderCount || 0) > 0) {
       throw conflict("This product appears in existing orders. Archive it instead so order history stays intact.");
     }
-    if (product.trackStock && (product.stockQty || 0) > 0) {
+    if (invoicesSnap.docs.some(doc => (doc.get("items") || []).some(item => item.productId === id || item.sku === product.sku))) {
+      throw conflict("This product appears in existing invoices. Archive it instead so invoice history stays intact.");
+    }
+    if ((product.reservedQty || 0) > 0 || (product.trackStock && (product.stockQty || 0) > 0)) {
       throw conflict("This product still has stock recorded. Archive it, or adjust stock to zero first.");
+    }
+    const movementsSnap = await tx.get(db().collection("inventoryMovements").where("productId", "==", id).limit(1));
+    if (!movementsSnap.empty) {
+      throw conflict("This product has inventory movement history. Archive it instead so stock history stays intact.");
     }
     const release = await releaseProductImages(tx, id, product);
     release();
