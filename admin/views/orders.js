@@ -73,7 +73,7 @@ async function renderList(el, ctx) {
             <td data-label="Invoice">${o.invoiceNo ? esc(o.invoiceNo) : '<span class="muted">—</span>'}</td>
             <td data-label="Date" class="nowrap">${date(o.createdAt, true)}</td>
             <td data-label="Actions" class="right"><div style="display:inline-flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
-              <a class="btn btn-outline btn-sm" href="#/orders/${esc(o.id)}">${o.status === "pending" ? "Edit" : "View"}</a>
+              <a class="btn btn-outline btn-sm" href="#/orders/${esc(o.id)}">${["pending", "confirmed", "processing"].includes(o.status) && !o.invoiceNo ? "Edit" : "View"}</a>
               ${isOwner ? `<button class="btn btn-danger btn-sm" type="button" data-delete-order="${esc(o.id)}">Delete</button>` : ""}
             </div></td>
           </tr>`).join("")}
@@ -119,7 +119,7 @@ async function renderList(el, ctx) {
 export function lineEditor(container, products, initial, { onChange, ignoreMinQty = false } = {}) {
   const lines = initial.map(l => ({ ...l }));
   const bySku = new Map(products.map(p => [p.sku, p]));
-  const startQty = p => (ignoreMinQty ? 1 : p.minQty || 1);
+  const startQty = () => 1;
 
   const draw = () => {
     container.innerHTML = `
@@ -342,6 +342,7 @@ async function renderDetail(el, ctx, id) {
   const flow = ["pending", "confirmed", "processing", "dispatched", "completed"];
   const currentIndex = flow.indexOf(order.status);
   const activeInvoice = order.invoices.find(i => i.status === "issued");
+  const canEditOrder = ["pending", "confirmed", "processing"].includes(order.status) && !activeInvoice;
   const reload = () => render(el, ctx);
   const waCustomer = `https://wa.me/${encodeURIComponent(c.phone || "")}?text=${encodeURIComponent(`Hello ${c.name},\n\nRegarding your order ${order.orderNo} with ONE STOP SOLUTION (OSS):\n\n`)}`;
 
@@ -349,6 +350,7 @@ async function renderDetail(el, ctx, id) {
     <div class="page-head">
       <div><a href="#/orders" class="muted small">← Orders</a><h1>Order ${esc(order.orderNo)}</h1><p>${orderBadge(order.status)} · ${order.source === "web" ? "Website order" : "Created by admin"} · ${date(order.createdAt, true)}</p></div>
       <div class="page-actions" id="actions">
+        ${canEditOrder ? '<button class="btn btn-outline" type="button" id="edit-order-btn">Edit order</button>' : ""}
         ${(ORDER_TRANSITIONS[order.status] || []).map(s => `<button class="btn ${NEXT_ACTIONS[s][1]}" type="button" data-status="${s}">${NEXT_ACTIONS[s][0]}</button>`).join("")}
         ${ctx.admin?.role === "owner" ? `<button class="btn btn-danger" type="button" id="delete-order-btn" ${activeInvoice ? 'disabled title="Cancel the active invoice first"' : ""}>Delete order</button>` : ""}
       </div>
@@ -356,12 +358,12 @@ async function renderDetail(el, ctx, id) {
 
     ${order.status !== "cancelled" ? `<div class="status-steps" style="margin-bottom:16px">${flow.map((s, i) => `<span class="${i < currentIndex ? "done" : i === currentIndex ? "current" : ""}">${esc(ORDER_STATUSES[s])}</span>`).join("")}</div>` : `<div class="notice error" style="margin-bottom:16px">Cancelled${order.cancelReason ? `: ${esc(order.cancelReason)}` : ""}</div>`}
 
-    ${pending && !t.priced ? '<div class="notice warn" style="margin-bottom:16px">Some items have no price. Click <strong>Edit items & prices</strong> to set prices before confirming.</div>' : ""}
+    ${pending && !t.priced ? '<div class="notice warn" style="margin-bottom:16px">Some items have no price. Click <strong>Edit order</strong> to set prices before confirming.</div>' : ""}
 
     <div class="detail-grid">
       <div class="grid">
         <section class="card">
-          <div class="card-head"><h2>Items</h2>${pending ? '<button class="btn btn-outline btn-sm" type="button" id="edit-items">Edit items & prices</button>' : ""}</div>
+          <div class="card-head"><h2>Items</h2>${canEditOrder ? '<button class="btn btn-outline btn-sm" type="button" id="edit-items">Edit items & prices</button>' : ""}</div>
           <div class="table-wrap"><table class="table responsive">
             <thead><tr><th>Product</th><th class="right">Qty</th><th class="right">Unit price</th><th class="right">Discount</th>${order.taxSnapshot?.mode === "gst" ? '<th class="right">GST</th>' : ""}<th class="right">Total</th><th>Stock</th></tr></thead>
             <tbody>${order.items.map(i => `
@@ -458,42 +460,73 @@ async function renderDetail(el, ctx, id) {
     catch (error) { toastError(error); }
   });
 
-  /* ---- edit items ---- */
-  el.querySelector("#edit-items")?.addEventListener("click", async () => {
+  /* ---- edit order (items, prices, customer, shipping, GST, notes) ---- */
+  const openEditOrder = async () => {
     let products;
     try { products = await api.get("/admin/products"); } catch (error) { return toastError(error); }
     const modal = openModal({
       title: `Edit order ${order.orderNo}`,
       size: "wide",
-      body: `<div id="edit-lines"></div>
-        <div class="form-grid" style="margin-top:16px">${selectField({ name: "placeOfSupply", label: "Place of supply (for GST)", value: order.placeOfSupply || "", options: stateOptions(), required: false })}</div>
-        <p class="muted small">Leave a price empty to use the catalogue price. Items without any price must be priced before confirming.</p>
-        <div class="notice error" id="edit-error" hidden></div>`,
-      foot: '<button class="btn btn-outline" type="button" data-close>Cancel</button><button class="btn btn-primary" type="button" id="edit-save">Save changes</button>'
+      body: `<form id="edit-order-form" novalidate>
+        ${!pending ? `<p class="notice warn" style="margin-top:0">This order is <strong>${esc(ORDER_STATUSES[order.status])}</strong>. Saving item changes will safely adjust reserved stock.</p>` : ""}
+        <h3 style="margin:0 0 8px">Products & prices</h3>
+        <div id="edit-lines"></div>
+        <p class="muted small" style="margin-top:8px">Leave unit price empty to use the catalogue price. Enter a lower price to apply a discount.</p>
+        <hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
+        <h3 style="margin:0 0 8px">Customer, shipping & GST details</h3>
+        <div class="form-grid">
+          ${field({ name: "customer.name", label: "Customer name", value: c.name || "", required: true })}
+          ${field({ name: "customer.business", label: "Business name", value: c.business || "" })}
+          ${field({ name: "customer.email", label: "Email", value: c.email || "", type: "email" })}
+          ${field({ name: "customer.gstin", label: "GSTIN", value: c.gstin || "", attrs: 'maxlength="15" style="text-transform:uppercase"' })}
+          ${selectField({ name: "customer.stateCode", label: "Customer state", value: c.stateCode || "", options: stateOptions(), required: false })}
+          ${selectField({ name: "placeOfSupply", label: "Place of supply (for GST)", value: order.placeOfSupply || "", options: stateOptions(), required: false })}
+          ${field({ name: "customer.billingAddress", label: "Billing address", value: c.billingAddress || "", type: "textarea", full: true })}
+          ${field({ name: "customer.shippingAddress", label: "Shipping / delivery address", value: c.shippingAddress || "", type: "textarea", full: true })}
+          ${field({ name: "notes", label: "Order / delivery notes", value: order.notes || "", type: "textarea", full: true, attrs: 'maxlength="1000"' })}
+        </div>
+        <div class="notice error" id="edit-error" hidden style="margin-top:12px"></div>
+      </form>`,
+      foot: '<button class="btn btn-outline" type="button" data-close>Cancel</button><button class="btn btn-primary" type="submit" form="edit-order-form" id="edit-save">Save changes</button>'
     });
     const editor = lineEditor(modal.$("#edit-lines"), products, order.items.map(i => ({
       sku: i.sku, name: i.name, qty: i.qty,
       unitPrice: i.priceSource === "admin" ? i.unitPrice : null,
       gstRate: i.gstRate
     })));
-    modal.$("#edit-save").addEventListener("click", async e => {
+    modal.$("#edit-order-form").addEventListener("submit", async e => {
+      e.preventDefault();
       const errorBox = modal.$("#edit-error");
       errorBox.hidden = true;
       let items;
       try { items = editor.items(); } catch (error) { errorBox.textContent = error.message; errorBox.hidden = false; return; }
-      setBusy(e.currentTarget, true);
+      const f = e.target.elements;
+      const customerBody = { phone: c.phone };
+      for (const k of ["name", "business", "email", "gstin", "stateCode", "billingAddress", "shippingAddress"]) {
+        customerBody[k] = f[`customer.${k}`].value;
+      }
+      const btn = modal.$("#edit-save");
+      setBusy(btn, true);
       try {
-        await api.patch(`/admin/orders/${encodeURIComponent(order.id)}`, { items, placeOfSupply: modal.$('[name="placeOfSupply"]').value });
+        await api.patch(`/admin/orders/${encodeURIComponent(order.id)}`, {
+          items,
+          customer: customerBody,
+          placeOfSupply: f.placeOfSupply.value,
+          notes: f.notes.value
+        });
         toast("Order updated.", "success");
         modal.close();
         reload();
       } catch (error) {
+        showFormErrors(e.target, error);
         errorBox.textContent = error.message;
         errorBox.hidden = false;
-        setBusy(e.currentTarget, false);
+        setBusy(btn, false);
       }
     });
-  });
+  };
+  el.querySelector("#edit-order-btn")?.addEventListener("click", openEditOrder);
+  el.querySelector("#edit-items")?.addEventListener("click", openEditOrder);
 
   /* ---- invoice preview & issue ---- */
   el.querySelector("#preview-invoice")?.addEventListener("click", () => openInvoicePreview(order, ctx));

@@ -80,9 +80,10 @@ export async function readProductsBySku(tx, lines) {
   });
 }
 
-// `enforceMinQty: false` is for offline (walk-in) invoices, where the admin may
-// sell any positive quantity. Website and admin orders keep the product MOQ.
-export function validateOrderable(entries, { enforceMinQty = true } = {}) {
+// `enforceMinQty`: product MOQ is a business preference/guideline, not a hard
+// blocker for orders or offline invoices (default false). Stock, availability,
+// and positive integer quantity checks still apply.
+export function validateOrderable(entries, { enforceMinQty = false } = {}) {
   const problems = [];
   for (const { data, line } of entries) {
     if (data.status !== "active") problems.push(`${data.sku} is not currently offered.`);
@@ -321,7 +322,7 @@ export async function listOrders({ status, q, limit = 25, before } = {}) {
 }
 
 /* ---------------------------------------------------------
-   EDIT (pending orders only)
+   EDIT (pending, confirmed, or processing orders without an active invoice)
 --------------------------------------------------------- */
 
 export async function updatePendingOrder(id, input, admin) {
@@ -333,22 +334,52 @@ export async function updatePendingOrder(id, input, admin) {
   const adminNotes = v.has("adminNotes") ? v.string("adminNotes", { max: 2000 }) : undefined;
   const notes = v.has("notes") ? v.string("notes", { max: 1000 }) : undefined;
   v.assert();
-  const customer = input?.customer ? parseCustomer(input.customer, { prefix: "customer." }) : null;
 
   await db().runTransaction(async tx => {
     const snap = await tx.get(ref);
     if (!snap.exists) throw notFound("Order not found.");
-    const order = snap.data();
+    const order = { id, ...snap.data() };
 
-    const editingContent = lines || customer || placeOfSupply !== undefined;
-    if (editingContent && order.status !== "pending") {
-      throw conflict("Only orders awaiting confirmation can be edited. Cancel and re-create the order to change it.");
+    const customer = input?.customer
+      ? parseCustomer({ ...input.customer, phone: input.customer.phone || order.customer.phone }, { prefix: "customer." })
+      : null;
+
+    const editingContent = Boolean(lines || customer || placeOfSupply !== undefined);
+    if (editingContent && order.status === "cancelled") {
+      throw conflict("Cancelled orders cannot be edited.");
+    }
+    if (editingContent && ["dispatched", "completed"].includes(order.status)) {
+      throw conflict("Dispatched or completed orders cannot have their items or totals edited.");
+    }
+
+    const invoice = editingContent && order.invoiceId
+      ? await tx.get(db().collection("invoices").doc(order.invoiceId))
+      : null;
+    if (invoice?.exists && invoice.get("status") === "issued") {
+      throw conflict(`Invoice ${invoice.get("invoiceNo")} is active for this order. Cancel the invoice before editing the order.`);
     }
 
     const settings = await getSettings(tx);
     const existingItems = await tx.get(ref.collection("items"));
+    const oldItems = existingItems.docs.map(doc => ({ ref: doc.ref, ...doc.data() })).sort((a, b) => a.lineNo - b.lineNo);
+
     let entries = null;
-    if (lines) entries = await readProductsBySku(tx, lines);
+    let removedReservedSnaps = [];
+    const oldReservedMap = new Map();
+    for (const item of oldItems) {
+      if (item.reservedQty > 0) {
+        oldReservedMap.set(item.productId, (oldReservedMap.get(item.productId) || 0) + item.reservedQty);
+      }
+    }
+
+    if (lines) {
+      entries = await readProductsBySku(tx, lines);
+      const newIds = new Set(entries.map(e => e.ref.id));
+      const removedIds = [...oldReservedMap.keys()].filter(pid => !newIds.has(pid));
+      if (removedIds.length) {
+        removedReservedSnaps = await Promise.all(removedIds.map(pid => tx.get(db().collection("products").doc(pid))));
+      }
+    }
 
     const update = { updatedAt: FieldValue.serverTimestamp() };
     if (adminNotes !== undefined) update.adminNotes = adminNotes;
@@ -356,14 +387,58 @@ export async function updatePendingOrder(id, input, admin) {
 
     if (editingContent) {
       const pos = placeOfSupply ?? (customer?.stateCode || order.placeOfSupply || "");
+      const isReservedOrder = ["confirmed", "processing"].includes(order.status);
       let items;
+
       if (entries) {
-        validateOrderable(entries);
+        if (isReservedOrder) {
+          // Validate product status/availability and check only the additional stock needed (delta).
+          const problems = [];
+          const deltaChecks = [];
+          for (const entry of entries) {
+            const oldRes = oldReservedMap.get(entry.ref.id) || 0;
+            const delta = entry.data.trackStock ? entry.qty - oldRes : 0;
+            if (entry.data.status !== "active") problems.push(`${entry.data.sku} is not currently offered.`);
+            else if (!isOrderable(entry.data) && delta > 0) problems.push(`${entry.data.sku} is ${availabilityOf(entry.data) === "coming_soon" ? "coming soon" : "out of stock"}.`);
+            if (delta > 0) deltaChecks.push({ data: entry.data, qty: delta });
+          }
+          if (problems.length) throw badRequest(problems.join(" "), { problems });
+          assertAvailable(deltaChecks);
+        } else {
+          validateOrderable(entries);
+        }
         items = buildItems(entries, { admin: true });
       } else {
-        items = existingItems.docs.map(doc => doc.data()).sort((a, b) => a.lineNo - b.lineNo);
+        items = oldItems;
       }
+
       const priced = priceOrder(items, settings, pos);
+      if (isReservedOrder && !priced.totals.priced) {
+        throw conflict("Confirmed orders must have a price for every item.");
+      }
+
+      // Apply safe stock delta for confirmed/processing orders without duplicate deductions.
+      if (entries && isReservedOrder) {
+        const releaseEntries = [];
+        const reserveEntries = [];
+        removedReservedSnaps.forEach(pSnap => {
+          if (!pSnap.exists) return;
+          const reserved = oldReservedMap.get(pSnap.id) || 0;
+          if (reserved > 0) releaseEntries.push({ ref: pSnap.ref, data: pSnap.data(), reserved });
+        });
+        entries.forEach((entry, idx) => {
+          const oldRes = oldReservedMap.get(entry.ref.id) || 0;
+          const newRes = entry.data.trackStock ? entry.qty : 0;
+          const delta = newRes - oldRes;
+          if (delta > 0) reserveEntries.push({ ref: entry.ref, data: entry.data, qty: delta });
+          else if (delta < 0) releaseEntries.push({ ref: entry.ref, data: entry.data, reserved: -delta });
+          priced.items[idx].reservedQty = newRes;
+        });
+        if (releaseEntries.length) releaseInTx(tx, releaseEntries, order, actor, `Order ${order.orderNo} edited`);
+        if (reserveEntries.length) reserveInTx(tx, reserveEntries, order, actor);
+        update.stockReserved = priced.items.some(i => i.reservedQty > 0);
+      }
+
       update.totals = priced.totals;
       update.taxSnapshot = priced.taxSnapshot;
       update.placeOfSupply = pos;
@@ -380,7 +455,12 @@ export async function updatePendingOrder(id, input, admin) {
     }
 
     tx.update(ref, update);
-    tx.set(auditRef(), auditEntry(actor, "order.update", "order", id, { orderNo: order.orderNo, items: Boolean(lines), customer: Boolean(customer) }));
+    tx.set(auditRef(), auditEntry(actor, "order.update", "order", id, {
+      orderNo: order.orderNo,
+      items: Boolean(lines),
+      customer: Boolean(customer),
+      status: order.status
+    }));
   });
 
   return getOrder(id);

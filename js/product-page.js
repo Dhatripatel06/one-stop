@@ -67,13 +67,13 @@ function render() {
               <div class="pdp-buy">
                 <div class="stepper stepper-lg" id="qty-stepper">
                   <button type="button" data-delta="-1" aria-label="Decrease quantity">−</button>
-                  <input id="qty-input" type="number" inputmode="numeric" min="${min}" max="100000" step="1" value="${Math.max(inCart, min)}">
+                  <input id="qty-input" type="number" inputmode="numeric" min="1" max="100000" step="1" value="${Math.max(inCart, 1)}">
                   <button type="button" data-delta="1" aria-label="Increase quantity">+</button>
                 </div>
                 <button type="button" class="btn btn-primary btn-lg" id="add-btn">${icon.bag}<span>${inCart ? "Update order" : "Add to order"}</span></button>
               </div>
               <p class="field-error" id="qty-error" role="alert" hidden></p>
-              <p class="field-hint">${min > 1 ? `Minimum order: ${min} ${escapeHtml(product.unit || "pcs")}. ` : ""}${business.minOrderValue ? `Minimum order value ${money(business.minOrderValue)}.` : ""}</p>
+              <p class="field-hint">${min > 1 ? `Recommended MOQ: ${min} ${escapeHtml(product.unit || "pcs")}. ` : ""}${business.minOrderValue ? `Minimum order value ${money(business.minOrderValue)}.` : ""}</p>
             </div>` : `
             <p class="notice ${product.availability === "coming_soon" ? "" : "warn"}">${availabilityText(product)}. You can still ask us about this product on WhatsApp.</p>`}
           <a class="btn btn-wa btn-lg btn-block" href="${waUrl(business.whatsapp, productEnquiryMessage(product, business))}" target="_blank" rel="noopener">${icon.whatsapp}Ask about this product on WhatsApp</a>
@@ -122,7 +122,6 @@ function bindDetail(images) {
     const value = Number(input.value);
     let message = "";
     if (!Number.isInteger(value) || value < 1) message = "Enter a whole number.";
-    else if (value < min) message = `Minimum order for this product is ${min} ${product.unit || "pcs"}.`;
     else if (value > 100000) message = "For quantities this large, please contact us on WhatsApp.";
     error.textContent = message;
     error.hidden = !message;
@@ -132,7 +131,7 @@ function bindDetail(images) {
 
   document.querySelectorAll("[data-delta]").forEach(button => {
     button.addEventListener("click", () => {
-      input.value = Math.max(min, (Number(input.value) || min) + Number(button.dataset.delta));
+      input.value = Math.max(1, (Number(input.value) || 1) + Number(button.dataset.delta));
       validate();
     });
   });

@@ -61,14 +61,14 @@ function lineHtml(line) {
         <div class="line-controls"><button class="remove-btn" type="button" data-remove="${escapeHtml(line.sku)}">Remove</button></div>
       </div>`;
   }
-  const problem = lineProblems[line.sku] || (!p.orderable ? `${p.availability === "coming_soon" ? "Coming soon" : "Out of stock"} — please remove it.` : line.qty < p.minQty ? `Minimum order is ${p.minQty} ${p.unit}.` : "");
+  const problem = lineProblems[line.sku] || (!p.orderable ? `${p.availability === "coming_soon" ? "Coming soon" : "Out of stock"} — please remove it.` : "");
   const total = p.effectivePrice !== null ? money(p.effectivePrice * line.qty) : "Price on request";
   return `
     <div class="line-item" data-line="${escapeHtml(line.sku)}">
       <a href="${productUrl(p)}"><img src="${escapeHtml(imageOf(p, 200))}" alt="" loading="lazy" onerror="this.onerror=null;this.src='${FALLBACK_IMAGE}'"></a>
       <div>
         <h3><a href="${productUrl(p)}">${escapeHtml(displayName(p.name))}</a></h3>
-        <p class="meta">${escapeHtml(p.sku)} · ${p.effectivePrice !== null ? `${money(p.effectivePrice)} each` : "Price on request"}${p.minQty > 1 ? ` · Min. ${p.minQty}` : ""}</p>
+        <p class="meta">${escapeHtml(p.sku)} · ${p.effectivePrice !== null ? `${money(p.effectivePrice)} each` : "Price on request"}${p.minQty > 1 ? ` · MOQ ${p.minQty}` : ""}</p>
       </div>
       <div class="line-controls">
         ${stepperHtml(p.sku, line.qty, p.minQty, { label: `quantity of ${displayName(p.name)}` })}

@@ -159,7 +159,7 @@ export function bindCartControls(root, findProduct, onChange) {
     if (add) {
       const product = findProduct(add.dataset.add);
       if (!product) return;
-      cart.set(product.sku, Math.max(product.minQty || 1, 1));
+      cart.set(product.sku, 1);
       toast(`${displayName(product.name)} added to your order`, "success");
       onChange?.(product.sku);
       return;
@@ -170,10 +170,9 @@ export function bindCartControls(root, findProduct, onChange) {
       const product = findProduct(wrap.dataset.stepper);
       if (!product) return;
       const input = wrap.querySelector("input");
-      const min = product.minQty || 1;
       let next = (Number(input.value) || 0) + Number(step.dataset.step);
-      if (Number(step.dataset.step) < 0 && next < min) next = 0;
-      if (Number(step.dataset.step) > 0 && next < min) next = min;
+      if (Number(step.dataset.step) < 0 && next < 1) next = 0;
+      if (Number(step.dataset.step) > 0 && next < 1) next = 1;
       cart.set(product.sku, next);
       onChange?.(product.sku);
     }
@@ -185,12 +184,7 @@ export function bindCartControls(root, findProduct, onChange) {
     const wrap = input.closest("[data-stepper]");
     const product = findProduct(wrap.dataset.stepper);
     if (!product) return;
-    let value = Math.floor(Number(input.value) || 0);
-    const min = product.minQty || 1;
-    if (value > 0 && value < min) {
-      toast(`Minimum order for this product is ${min} ${product.unit || "pcs"}.`, "error");
-      value = min;
-    }
+    const value = Math.max(0, Math.floor(Number(input.value) || 0));
     cart.set(product.sku, value);
     onChange?.(product.sku);
   });
