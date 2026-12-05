@@ -207,7 +207,8 @@ with sync_playwright() as p:
 
     def stock_return():
         before = ok(http("GET", f"/admin/products/{data['B']['id']}", owner_token), "product")["stockQty"]
-        page.locator('[data-outcome="restocked"]').filter(has_text="restock").nth(1).click()
+        # Both returns come from one correction (same timestamp), so pick B's row by SKU, not by position.
+        page.locator("#returns-card li").filter(has_text=data["B"]["sku"]).locator('[data-outcome="restocked"]').click()
         confirm = page.locator("dialog.modal").last
         expect(confirm).to_contain_text("Restock")
         confirm.locator("[data-ok]").click()

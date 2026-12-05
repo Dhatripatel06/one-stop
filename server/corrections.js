@@ -47,7 +47,7 @@ import { MAX_LINE_QTY, MAX_ORDER_LINES, NOTE_TYPES, PAYMENT_METHODS, creditNoteD
 import { getSettings } from "./settings.js";
 import { readProductsBySku, buildItems } from "./orders.js";
 import { availabilityOf, isOrderable } from "./products.js";
-import { assertAvailable, deductForCorrectionInTx, receiveReturnInTx, releaseInTx, reserveInTx } from "./inventory.js";
+import { assertAvailable, deductForCorrectionInTx, receiveReturnInTx, releaseInTx, reserveInTx, restoreSaleInTx } from "./inventory.js";
 import { financialYear, getInvoice } from "./invoices.js";
 
 const invoices = () => db().collection("invoices");
@@ -55,6 +55,10 @@ const corrections = () => db().collection("invoiceCorrections");
 const notesCol = () => db().collection("adjustmentNotes");
 const refunds = () => db().collection("refunds");
 const stockReturns = () => db().collection("stockReturns");
+// Previous versions of invoices changed with "Edit invoice".
+const revisions = () => db().collection("invoiceRevisions");
+// Full copies of deleted invoices, with their payments and refunds.
+const deletedInvoices = () => db().collection("deletedInvoices");
 
 const REQUEST_ID = /^[A-Za-z0-9_-]{16,64}$/;
 const directReads = { get: ref => ref.get() };
@@ -375,12 +379,13 @@ function parseCorrectionInput(input, { forWrite }) {
   return { reason, requestId, expectedVersion, changes, add, customer };
 }
 
-function customerAmendment(current = {}, proposed) {
+function customerAmendment(current = {}, proposed, { allowGstin = false } = {}) {
   if (!proposed) return { customer: current, changes: {} };
   // GSTIN and state decide who was supplied and which tax applies. They
   // cannot be "corrected" by a note: that needs a full credit note and a
-  // new invoice to the right details.
-  for (const key of ["gstin", "stateCode"]) {
+  // new invoice to the right details. A direct edit may fix a mistyped
+  // GSTIN; the state (place of supply) stays as issued in both cases.
+  for (const key of allowGstin ? ["stateCode"] : ["gstin", "stateCode"]) {
     if (proposed[key] !== undefined && (proposed[key] || "") !== (current[key] || "")) {
       throw badRequest(
         "The customer's GSTIN and state (place of supply) cannot be changed by a correction. Cancel every product with a credit note and issue a new invoice to the correct details.",
@@ -390,7 +395,7 @@ function customerAmendment(current = {}, proposed) {
   }
   const customer = { ...current };
   const changes = {};
-  for (const key of CUSTOMER_FIELDS) {
+  for (const key of allowGstin ? [...CUSTOMER_FIELDS, "gstin"] : CUSTOMER_FIELDS) {
     if (proposed[key] === undefined) continue;
     if ((proposed[key] || "") === (current[key] || "")) continue;
     changes[key] = { from: current[key] || "", to: proposed[key] || "" };
@@ -406,7 +411,10 @@ function customerAmendment(current = {}, proposed) {
 const RESERVED = ["confirmed", "processing"];
 const DELIVERED = ["dispatched", "completed"];
 
-async function prepare(reader, invoiceId, input, { forWrite }) {
+// mode "correction": credit / debit notes against a paid invoice.
+// mode "edit": the owner rewrites the invoice itself (see editInvoice).
+async function prepare(reader, invoiceId, input, { forWrite, mode = "correction" }) {
+  const edit = mode === "edit";
   const parsed = parseCorrectionInput(input, { forWrite });
 
   // ---- reads
@@ -414,20 +422,29 @@ async function prepare(reader, invoiceId, input, { forWrite }) {
   const snap = await reader.get(invoiceRef);
   if (!snap.exists) throw notFound("Invoice not found.");
   const invoice = { id: snap.id, ...snap.data() };
-  const version = invoice.correctionVersion || 0;
+  const version = edit ? invoice.editVersion || 0 : invoice.correctionVersion || 0;
 
-  const existing = forWrite ? await reader.get(corrections().doc(`corr-${parsed.requestId}`)) : null;
+  const existing = forWrite
+    ? await reader.get(edit ? revisions().doc(`rev-${parsed.requestId}`) : corrections().doc(`corr-${parsed.requestId}`))
+    : null;
   if (existing?.exists) return { duplicate: existing };
 
-  if (invoice.status !== "issued") throw conflict("Only an active invoice can be corrected.");
-  if (!(invoice.amountPaid > 0) && version === 0) {
+  if (invoice.status !== "issued") throw conflict(edit ? "Only an active invoice can be edited." : "Only an active invoice can be corrected.");
+  if (edit && ((invoice.correctionVersion || 0) > 0 || invoice.creditTotal || invoice.debitTotal)) {
+    // The credit / debit notes describe changes to the lines as issued;
+    // rewriting those lines would make the notes wrong.
+    throw conflict("This invoice already has credit / debit notes. Change it with Make correction instead of editing it.");
+  }
+  if (!edit && !(invoice.amountPaid > 0) && version === 0) {
     throw conflict("No payment is recorded on this invoice. Unpaid invoices are corrected by cancelling and re-issuing them.");
   }
   if (forWrite && parsed.expectedVersion !== version) {
-    throw conflict("This invoice was corrected by someone else while you were editing. Reload it and review the latest figures before correcting again.", { currentVersion: version });
+    throw conflict(edit
+      ? "This invoice was changed by someone else while you were editing. Reload it and review the latest figures before editing again."
+      : "This invoice was corrected by someone else while you were editing. Reload it and review the latest figures before correcting again.", { currentVersion: version });
   }
 
-  const latest = invoice.latestCorrectionId ? await reader.get(corrections().doc(invoice.latestCorrectionId)) : null;
+  const latest = !edit && invoice.latestCorrectionId ? await reader.get(corrections().doc(invoice.latestCorrectionId)) : null;
   const currentLines = (latest?.exists ? latest.get("after").lines : invoice.lines).map(lineState);
   const currentCustomer = latest?.exists ? latest.get("after").customer : invoice.customer;
   const settings = await getSettings(reader);
@@ -464,15 +481,18 @@ async function prepare(reader, invoiceId, input, { forWrite }) {
     return item;
   });
 
-  const amendment = customerAmendment(currentCustomer, parsed.customer);
+  const amendment = customerAmendment(currentCustomer, parsed.customer, { allowGstin: edit });
   const currentNet = currentNetOf(invoice);
   const plan = planCorrection({ current: currentLines, changes: parsed.changes, added, tax, roundOff: settings.roundOff, currentNet });
   if (!plan.changes.length && !Object.keys(amendment.changes).length) {
     throw badRequest("Nothing has changed. Change a quantity, price or GST rate, add or cancel a product, or correct the customer's details.");
   }
+  if (edit && !plan.after.some(line => line.qty > 0)) {
+    throw badRequest("An invoice needs at least one product. To remove every product, delete the invoice instead.");
+  }
 
-  // GST: credit notes have a legal deadline.
-  if (plan.credit && tax.mode === "gst") {
+  // GST: credit notes have a legal deadline (edits issue no notes).
+  if (!edit && plan.credit && tax.mode === "gst") {
     const deadline = creditNoteDeadline(invoice.fy);
     if (deadline && Date.now() > deadline.getTime()) {
       throw conflict(`The GST time limit for credit notes against invoice ${invoice.invoiceNo} ended on 30 November ${deadline.getUTCFullYear()}. Consult your accountant before adjusting this invoice.`);
@@ -525,24 +545,27 @@ async function prepare(reader, invoiceId, input, { forWrite }) {
   if (problems.length) throw badRequest(problems.join(" "), { problems });
   assertAvailable(availabilityChecks);
 
-  // Money after the correction.
-  const projected = {
-    ...invoice,
-    creditTotal: (invoice.creditTotal || 0) + plan.creditTotal,
-    debitTotal: (invoice.debitTotal || 0) + plan.debitTotal
-  };
+  // Money after the change. A correction adds notes; an edit replaces the
+  // invoice totals themselves.
+  const projected = edit
+    ? { ...invoice, totals: plan.afterTotals }
+    : {
+      ...invoice,
+      creditTotal: (invoice.creditTotal || 0) + plan.creditTotal,
+      debitTotal: (invoice.debitTotal || 0) + plan.debitTotal
+    };
   const before = invoiceBalance(invoice);
   const afterBalance = invoiceBalance(projected);
   if (afterBalance.refundDue < (invoice.refundPending || 0)) {
-    throw conflict("A pending refund is larger than what would be owed back after this correction. Cancel or complete the pending refund first.");
+    throw conflict(`A pending refund is larger than what would be owed back after this ${edit ? "edit" : "correction"}. Cancel or complete the pending refund first.`);
   }
 
   const reconciliation = {
     originalTotal: before.originalTotal,
     previousNetTotal: before.netTotal,
-    creditNoteTotal: plan.creditTotal,
-    debitNoteTotal: plan.debitTotal,
-    adjustment: plan.netChange,
+    creditNoteTotal: edit ? 0 : plan.creditTotal,
+    debitNoteTotal: edit ? 0 : plan.debitTotal,
+    adjustment: edit ? afterBalance.netTotal - before.netTotal : plan.netChange,
     correctedTotal: afterBalance.netTotal,
     amountPaid: before.amountPaid,
     refunded: before.refunded,
@@ -554,22 +577,25 @@ async function prepare(reader, invoiceId, input, { forWrite }) {
   };
 
   return {
-    parsed, invoice, invoiceRef, version, settings, tax, plan, amendment, reconciliation, projected,
+    mode, parsed, invoice, invoiceRef, version, settings, tax, plan, amendment, reconciliation, projected,
     orderData, order, orderItems, reservedOrder, stockPlan, getProduct, currentLines, currentCustomer
   };
 }
 
 function previewView(ctx) {
   const { plan, reconciliation, stockPlan, amendment, invoice, tax } = ctx;
+  const edit = ctx.mode === "edit";
   return {
+    mode: ctx.mode,
     invoiceId: invoice.id,
     invoiceNo: invoice.invoiceNo,
     version: ctx.version,
     taxMode: tax.mode,
     changes: plan.changes,
     customerChanges: amendment.changes,
-    creditNote: plan.credit ? { ...plan.credit, documentTitle: NOTE_TYPES.credit } : null,
-    debitNote: plan.debit ? { ...plan.debit, documentTitle: NOTE_TYPES.debit } : null,
+    creditNote: !edit && plan.credit ? { ...plan.credit, documentTitle: NOTE_TYPES.credit } : null,
+    debitNote: !edit && plan.debit ? { ...plan.debit, documentTitle: NOTE_TYPES.debit } : null,
+    newTotals: edit ? plan.afterTotals : null,
     reconciliation,
     stock: stockPlan.map(s => ({ sku: s.sku, name: s.name, unit: s.unit, delta: s.delta, action: s.action, qty: s.qty, tracked: s.tracked }))
   };
@@ -603,6 +629,78 @@ function orderItemFields(line) {
     taxable: line.taxable, taxAmount: line.taxAmount,
     cgst: line.cgst, sgst: line.sgst, igst: line.igst, total: line.total
   };
+}
+
+/*
+  Stock and order-item writes shared by corrections and edits (inside their
+  transaction, after every read):
+    - reserved orders: reservation follows the quantity difference, and the
+      order items follow the invoice so dispatch deducts the right amount
+    - goods already handed over: added quantity is deducted now; removed
+      quantity waits as a stock return until it is actually received
+  `link` is stored on stock returns, `itemLink` on changed order items.
+*/
+function applyStockChanges(tx, ctx, { actor, stockRef, now, link, itemLink, addedKey }) {
+  const { invoice, stockPlan, getProduct, reservedOrder, plan, orderItems, order } = ctx;
+  const stockRecords = [];
+  const fakeOrder = { id: invoice.orderId, orderNo: invoice.orderNo };
+  for (const s of stockPlan) {
+    const product = getProduct(s.productId);
+    const entry = product ? { ref: product.ref, data: product.data } : null;
+    if (s.action === "reserve") reserveInTx(tx, [{ ...entry, qty: s.qty }], fakeOrder, actor, stockRef.reason, { invoiceId: invoice.id, invoiceNo: invoice.invoiceNo });
+    if (s.action === "release") releaseInTx(tx, [{ ...entry, reserved: s.qty }], fakeOrder, actor, stockRef.reason, { invoiceId: invoice.id, invoiceNo: invoice.invoiceNo });
+    if (s.action === "deduct") deductForCorrectionInTx(tx, [{ ...entry, qty: s.qty }], stockRef, actor);
+    let returnId = null;
+    if (s.action === "await_return") {
+      const returnRef = stockReturns().doc();
+      returnId = returnRef.id;
+      tx.set(returnRef, {
+        invoiceId: invoice.id, invoiceNo: invoice.invoiceNo,
+        orderId: invoice.orderId || null, orderNo: invoice.orderNo || null,
+        ...link,
+        productId: s.productId, sku: s.sku, name: s.name, unit: s.unit || "pcs",
+        qty: s.qty, status: "awaiting",
+        createdAt: now, createdBy: actor
+      });
+    }
+    stockRecords.push({ productId: s.productId, sku: s.sku, delta: s.delta, action: s.action, qty: s.qty, tracked: s.tracked, returnId });
+  }
+
+  // Reserved orders: dispatch reads the order items, so they follow the change.
+  let anyReserved = false;
+  if (reservedOrder) {
+    const byNo = new Map(plan.computedAfter.map(line => [line.lineNo, line]));
+    const reservedAfter = new Map(orderItems.map(i => [i.productId, i.reservedQty || 0]));
+    let nextItemNo = Math.max(0, ...orderItems.map(i => i.lineNo || 0));
+    for (const change of plan.changes) {
+      const computed = byNo.get(change.lineNo);
+      const planned = stockRecords.find(r => r.productId === change.productId);
+      const reservedChange = planned?.action === "reserve" ? planned.qty : planned?.action === "release" ? -planned.qty : 0;
+      const item = orderItems.find(i => i.productId === change.productId);
+      const reserved = Math.max(0, (item?.reservedQty || 0) + reservedChange);
+      reservedAfter.set(change.productId, reserved);
+      if (item) {
+        tx.update(item.ref, computed
+          ? { ...orderItemFields(computed), reservedQty: reserved, cancelledByCorrection: FieldValue.delete(), ...itemLink }
+          : { qty: 0, reservedQty: reserved, gross: 0, discount: 0, net: 0, taxable: 0, taxAmount: 0, cgst: 0, sgst: 0, igst: 0, total: 0, cancelledByCorrection: true, ...itemLink });
+      } else if (computed) {
+        const line = plan.after.find(l => l.lineNo === change.lineNo);
+        const product = getProduct(change.productId);
+        nextItemNo += 1;
+        tx.set(order.ref.collection("items").doc(), {
+          lineNo: nextItemNo,
+          productId: change.productId, sku: line.sku, name: line.name,
+          image: (product?.data.images || [])[0] || "", unit: line.unit, hsn: line.hsn,
+          priceSource: "admin",
+          ...orderItemFields(computed),
+          reservedQty: reserved,
+          [addedKey]: Object.values(itemLink)[0]
+        });
+      }
+    }
+    anyReserved = [...reservedAfter.values()].some(qty => qty > 0);
+  }
+  return { stockRecords, anyReserved };
 }
 
 export async function createCorrection(invoiceId, input, admin) {
@@ -674,64 +772,11 @@ export async function createCorrection(invoiceId, input, admin) {
     const stockRef = { invoiceId: invoice.id, invoiceNo: invoice.invoiceNo, orderId: invoice.orderId || null, orderNo: invoice.orderNo || null, reason: `Invoice ${invoice.invoiceNo} corrected (${label}): ${parsed.reason}` };
 
     // Stock — exactly once, in this transaction.
-    const stockRecords = [];
-    const fakeOrder = { id: invoice.orderId, orderNo: invoice.orderNo };
-    for (const s of stockPlan) {
-      const product = getProduct(s.productId);
-      const entry = product ? { ref: product.ref, data: product.data } : null;
-      if (s.action === "reserve") reserveInTx(tx, [{ ...entry, qty: s.qty }], fakeOrder, actor, stockRef.reason, { invoiceId: invoice.id, invoiceNo: invoice.invoiceNo });
-      if (s.action === "release") releaseInTx(tx, [{ ...entry, reserved: s.qty }], fakeOrder, actor, stockRef.reason, { invoiceId: invoice.id, invoiceNo: invoice.invoiceNo });
-      if (s.action === "deduct") deductForCorrectionInTx(tx, [{ ...entry, qty: s.qty }], stockRef, actor);
-      let returnId = null;
-      if (s.action === "await_return") {
-        const returnRef = stockReturns().doc();
-        returnId = returnRef.id;
-        tx.set(returnRef, {
-          invoiceId: invoice.id, invoiceNo: invoice.invoiceNo,
-          orderId: invoice.orderId || null, orderNo: invoice.orderNo || null,
-          correctionId, creditNoteNo: issuedNotes.credit?.noteNo || null,
-          productId: s.productId, sku: s.sku, name: s.name, unit: s.unit || "pcs",
-          qty: s.qty, status: "awaiting",
-          createdAt: now, createdBy: actor
-        });
-      }
-      stockRecords.push({ productId: s.productId, sku: s.sku, delta: s.delta, action: s.action, qty: s.qty, tracked: s.tracked, returnId });
-    }
-
-    // Reserved orders: dispatch reads the order items, so they follow the correction.
-    let anyReserved = false;
-    if (reservedOrder) {
-      const byNo = new Map(plan.computedAfter.map(line => [line.lineNo, line]));
-      const reservedAfter = new Map(orderItems.map(i => [i.productId, i.reservedQty || 0]));
-      let nextItemNo = Math.max(0, ...orderItems.map(i => i.lineNo || 0));
-      for (const change of plan.changes) {
-        const computed = byNo.get(change.lineNo);
-        const planned = stockRecords.find(r => r.productId === change.productId);
-        const reservedChange = planned?.action === "reserve" ? planned.qty : planned?.action === "release" ? -planned.qty : 0;
-        const item = orderItems.find(i => i.productId === change.productId);
-        const reserved = Math.max(0, (item?.reservedQty || 0) + reservedChange);
-        reservedAfter.set(change.productId, reserved);
-        if (item) {
-          tx.update(item.ref, computed
-            ? { ...orderItemFields(computed), reservedQty: reserved, cancelledByCorrection: FieldValue.delete(), correctionId }
-            : { qty: 0, reservedQty: reserved, gross: 0, discount: 0, net: 0, taxable: 0, taxAmount: 0, cgst: 0, sgst: 0, igst: 0, total: 0, cancelledByCorrection: true, correctionId });
-        } else if (computed) {
-          const line = plan.after.find(l => l.lineNo === change.lineNo);
-          const product = getProduct(change.productId);
-          nextItemNo += 1;
-          tx.set(order.ref.collection("items").doc(), {
-            lineNo: nextItemNo,
-            productId: change.productId, sku: line.sku, name: line.name,
-            image: (product?.data.images || [])[0] || "", unit: line.unit, hsn: line.hsn,
-            priceSource: "admin",
-            ...orderItemFields(computed),
-            reservedQty: reserved,
-            addedByCorrection: correctionId
-          });
-        }
-      }
-      anyReserved = [...reservedAfter.values()].some(qty => qty > 0);
-    }
+    const { stockRecords, anyReserved } = applyStockChanges(tx, ctx, {
+      actor, stockRef, now,
+      link: { correctionId, creditNoteNo: issuedNotes.credit?.noteNo || null },
+      itemLink: { correctionId }, addedKey: "addedByCorrection"
+    });
 
     if (orderData) {
       const orderUpdate = {
@@ -796,8 +841,233 @@ export async function createCorrection(invoiceId, input, admin) {
 }
 
 /* ---------------------------------------------------------
+   EDIT (owner): rewrite an issued invoice's lines, prices, GST rates or
+   customer details directly. The invoice keeps its number and payments.
+   Before anything changes, the full previous version is saved in
+   invoiceRevisions, so every edit can be traced and the old figures read.
+   Stock follows the same rules as corrections (difference only, exactly
+   once; removed goods come back only through a received stock return).
+   Not available once credit / debit notes exist — those describe the
+   lines as issued.
+--------------------------------------------------------- */
+
+function invoiceLine(line) {
+  return {
+    lineNo: line.lineNo, productId: line.productId, sku: line.sku, name: line.name,
+    hsn: line.hsn || "", unit: line.unit || "pcs", qty: line.qty,
+    listPrice: line.listPrice, unitPrice: line.unitPrice,
+    gross: line.gross, discount: line.discount, taxable: line.taxable, gstRate: line.gstRate,
+    cgst: line.cgst, sgst: line.sgst, igst: line.igst, taxAmount: line.taxAmount, total: line.total
+  };
+}
+
+export async function previewEdit(invoiceId, input) {
+  return previewView(await prepare(directReads, invoiceId, input, { forWrite: false, mode: "edit" }));
+}
+
+export async function editInvoice(invoiceId, input, admin) {
+  const actor = actorOf(admin);
+  let revisionId;
+
+  await db().runTransaction(async tx => {
+    const ctx = await prepare(tx, invoiceId, input, { forWrite: true, mode: "edit" });
+    if (ctx.duplicate) {
+      if (ctx.duplicate.get("invoiceId") !== invoiceId) throw conflict("This request ID is already in use.");
+      revisionId = ctx.duplicate.id;
+      return;
+    }
+    const { parsed, invoice, invoiceRef, version, plan, amendment, reconciliation, projected, orderData, order, reservedOrder, stockPlan } = ctx;
+    const customerRef = invoice.customerId ? db().collection("customers").doc(invoice.customerId) : null;
+    const customerSnap = customerRef ? await tx.get(customerRef) : null;
+
+    // ---- writes
+    const ref = revisions().doc(`rev-${parsed.requestId}`);
+    revisionId = ref.id;
+    const now = FieldValue.serverTimestamp();
+    const stockRef = { invoiceId: invoice.id, invoiceNo: invoice.invoiceNo, orderId: invoice.orderId || null, orderNo: invoice.orderNo || null, reason: `Invoice ${invoice.invoiceNo} edited: ${parsed.reason}` };
+    const { stockRecords, anyReserved } = applyStockChanges(tx, ctx, {
+      actor, stockRef, now, link: { revisionId }, itemLink: { revisionId }, addedKey: "addedByEdit"
+    });
+
+    // Offline sales: keep the record of deducted stock in step, so a later
+    // cancellation or deletion puts back exactly what is still out.
+    const update = {};
+    if (invoice.source === "offline") {
+      const deducted = new Map((invoice.stockDeducted || []).map(d => [d.productId, { ...d }]));
+      for (const s of stockPlan) {
+        if (!s.tracked) continue;
+        const entry = deducted.get(s.productId) || { productId: s.productId, sku: s.sku, qty: 0 };
+        if (s.action === "deduct") entry.qty += s.qty;
+        if (s.action === "await_return") entry.qty = Math.max(0, entry.qty - s.qty);
+        deducted.set(s.productId, entry);
+      }
+      update.stockDeducted = [...deducted.values()].filter(d => d.qty > 0);
+    }
+
+    const newLines = plan.computedAfter.map(invoiceLine);
+    const newTotal = plan.afterTotals.grandTotal;
+    const diff = newTotal - invoice.totals.grandTotal;
+
+    tx.set(ref, {
+      invoiceId: invoice.id,
+      invoiceNo: invoice.invoiceNo,
+      orderId: invoice.orderId || null,
+      orderNo: invoice.orderNo || null,
+      version: version + 1,
+      requestId: parsed.requestId,
+      reason: parsed.reason,
+      // The complete invoice content before this edit.
+      before: { lines: invoice.lines, totals: invoice.totals, customer: invoice.customer, stockDeducted: invoice.stockDeducted || null },
+      after: { lines: newLines, totals: plan.afterTotals, customer: amendment.customer },
+      changes: plan.changes,
+      customerChanges: amendment.changes,
+      reconciliation,
+      amountPaid: invoice.amountPaid || 0,
+      stock: stockRecords,
+      createdAt: now,
+      createdBy: actor
+    });
+
+    tx.update(invoiceRef, {
+      lines: newLines,
+      totals: plan.afterTotals,
+      customer: amendment.customer,
+      ...update,
+      editVersion: version + 1,
+      lastEditedAt: now,
+      lastEditedBy: actor,
+      ...balanceFields(projected)
+    });
+
+    if (orderData) {
+      const orderUpdate = {
+        invoiceNetTotal: newTotal,
+        updatedAt: now,
+        statusHistory: FieldValue.arrayUnion({ status: orderData.status, at: Timestamp.now(), by: actor.email || actor.uid, note: `Invoice ${invoice.invoiceNo} edited: ${parsed.reason}` })
+      };
+      if (reservedOrder) {
+        orderUpdate.totals = plan.afterTotals;
+        orderUpdate.stockReserved = anyReserved;
+      }
+      tx.update(order.ref, orderUpdate);
+    }
+    if (customerSnap?.exists && diff) {
+      tx.update(customerRef, { totalBilled: FieldValue.increment(diff), updatedAt: now });
+    }
+    tx.set(auditRef(), auditEntry(actor, "invoice.edit", "invoice", invoice.id, {
+      invoiceNo: invoice.invoiceNo, revisionId, version: version + 1, reason: parsed.reason,
+      totalBefore: invoice.totals.grandTotal, totalAfter: newTotal,
+      changes: plan.changes.map(c => ({ sku: c.sku, type: c.type, from: c.from, to: c.to })),
+      customerChanges: amendment.changes
+    }));
+  });
+
+  const [invoice, revision] = await Promise.all([getInvoice(invoiceId), revisions().doc(revisionId).get()]);
+  return { invoice, revision: revision.exists ? revisionView(revision) : null };
+}
+
+/* ---------------------------------------------------------
+   DELETE (owner): any invoice, active or cancelled.
+   A full copy of the invoice, its payments and refunds is kept in
+   deletedInvoices first. For an active invoice:
+     - recorded payments are voided (kept, marked "Invoice deleted")
+     - pending refunds are cancelled
+     - customer totals are reversed
+     - an offline sale puts back the stock it still has out
+     - the order is released so a new invoice can be issued from it
+   Not available once credit / debit notes exist: those are separate
+   numbered documents that refer to this invoice.
+--------------------------------------------------------- */
+
+export async function deleteInvoice(id, input, admin) {
+  const actor = actorOf(admin);
+  const v = new Validator(input);
+  const reason = v.string("reason", { required: true, min: 3, max: 300, label: "Reason" });
+  v.assert();
+
+  const ref = invoices().doc(id);
+  await db().runTransaction(async tx => {
+    // ---- reads
+    const snap = await tx.get(ref);
+    if (!snap.exists) throw notFound("Invoice not found. It may already have been deleted.");
+    const invoice = snap.data();
+    const [paymentSnap, refundSnap] = await Promise.all([
+      tx.get(db().collection("payments").where("invoiceId", "==", id)),
+      tx.get(refunds().where("invoiceId", "==", id))
+    ]);
+    const active = invoice.status === "issued";
+    const customerRef = invoice.customerId ? db().collection("customers").doc(invoice.customerId) : null;
+    const customer = customerRef && active ? await tx.get(customerRef) : null;
+    const orderRef = invoice.orderId ? db().collection("orders").doc(invoice.orderId) : null;
+    const order = orderRef ? await tx.get(orderRef) : null;
+    const restock = active && invoice.source === "offline" ? invoice.stockDeducted || [] : [];
+    const productSnaps = await Promise.all(restock.map(line => tx.get(db().collection("products").doc(line.productId))));
+
+    if ((invoice.correctionVersion || 0) > 0 || invoice.creditTotal || invoice.debitTotal) {
+      throw conflict("Credit / debit notes have been issued against this invoice, so it cannot be deleted. Change it with Make correction instead.");
+    }
+
+    // ---- writes
+    const now = FieldValue.serverTimestamp();
+    const payments = paymentSnap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    const refundList = refundSnap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    tx.set(deletedInvoices().doc(id), {
+      invoice, payments, refunds: refundList, reason,
+      wasActive: active, deletedAt: now, deletedBy: actor
+    });
+
+    if (active) {
+      for (const p of payments) {
+        if (p.status === "void") continue;
+        tx.update(db().collection("payments").doc(p.id), { status: "void", voidReason: `Invoice deleted: ${reason}`, voidedAt: now, voidedBy: actor });
+      }
+      for (const r of refundList) {
+        if (r.status !== "pending") continue;
+        tx.update(refunds().doc(r.id), { status: "cancelled", cancelReason: `Invoice deleted: ${reason}`, cancelledAt: now, cancelledBy: actor });
+      }
+      if (customer?.exists) {
+        const netPaid = (invoice.amountPaid || 0) - (invoice.refundedAmount || 0);
+        tx.update(customerRef, {
+          totalBilled: FieldValue.increment(-invoiceBalance(invoice).netTotal),
+          ...(netPaid ? { totalPaid: FieldValue.increment(-netPaid) } : {}),
+          updatedAt: now
+        });
+      }
+      restoreSaleInTx(
+        tx,
+        restock.map((line, i) => productSnaps[i].exists ? { ref: productSnaps[i].ref, data: productSnaps[i].data(), qty: line.qty } : null).filter(Boolean),
+        { id, invoiceNo: invoice.invoiceNo },
+        actor,
+        `Offline invoice ${invoice.invoiceNo} deleted: ${reason}`
+      );
+    }
+    if (order?.exists && order.get("invoiceId") === id) {
+      tx.update(orderRef, {
+        invoiceId: null,
+        invoiceNo: null,
+        invoiceNetTotal: FieldValue.delete(),
+        previousInvoice: { id, invoiceNo: invoice.invoiceNo, deleted: true },
+        updatedAt: now
+      });
+    }
+    tx.delete(ref);
+    tx.set(auditRef(), auditEntry(actor, "invoice.delete", "invoice", id, {
+      invoiceNo: invoice.invoiceNo, reason, wasActive: active,
+      grandTotal: invoice.totals?.grandTotal ?? null, amountPaid: invoice.amountPaid || 0,
+      paymentsVoided: active ? payments.filter(p => p.status !== "void").length : 0
+    }));
+  });
+  return { deleted: true };
+}
+
+/* ---------------------------------------------------------
    READ
 --------------------------------------------------------- */
+
+function revisionView(doc) {
+  const data = doc.data();
+  return { id: doc.id, ...data, createdAt: iso(data.createdAt) };
+}
 
 function correctionView(doc) {
   const data = doc.data();
@@ -834,14 +1104,16 @@ export async function getNote(id) {
 // Everything linked to one invoice, oldest first. Equality filters only, so
 // no composite index is needed.
 export async function invoiceRecords(invoiceId) {
-  const [c, n, r, s] = await Promise.all([
+  const [c, n, r, s, e] = await Promise.all([
     corrections().where("invoiceId", "==", invoiceId).get(),
     notesCol().where("invoiceId", "==", invoiceId).get(),
     refunds().where("invoiceId", "==", invoiceId).get(),
-    stockReturns().where("invoiceId", "==", invoiceId).get()
+    stockReturns().where("invoiceId", "==", invoiceId).get(),
+    revisions().where("invoiceId", "==", invoiceId).get()
   ]);
   const byDate = key => (a, b) => String(a[key]).localeCompare(String(b[key]));
   return {
+    revisions: e.docs.map(revisionView).sort((a, b) => a.version - b.version),
     corrections: c.docs.map(correctionView).sort((a, b) => a.version - b.version),
     adjustmentNotes: n.docs.map(noteView).sort(byDate("issuedAt")),
     refunds: r.docs.map(refundView).sort(byDate("requestedAt")),

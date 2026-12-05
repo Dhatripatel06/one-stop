@@ -7,7 +7,7 @@ import {
   paymentBadge, phoneDisplay, selectField, setBusy, showFormErrors, toRupeesInput, toast, toastError
 } from "../ui.js";
 import { amountInWords, invoiceBalance, stateName } from "../../shared/pricing.js";
-import { bindCorrectionPanels, canCorrect, correctionPanels } from "./corrections.js";
+import { bindCorrectionPanels, canCorrect, canEdit, confirmDeleteInvoice, correctionPanels, editHistoryPanel, hasNotes, openCorrectionModal } from "./corrections.js";
 import { INVOICE_THANK_YOU, PAYMENT_METHODS, balanceDueText, invoiceDate, invoiceTermsFor, isValidPhone, normalizePhone, separateShippingAddress } from "../../shared/constants.js";
 
 export async function render(el, ctx) {
@@ -163,7 +163,7 @@ async function renderList(el, ctx) {
               <td data-label="Date" class="nowrap">${date(i.issuedAt)}</td>
               <td data-label="Actions" class="right"><div style="display:inline-flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
                 <a class="btn btn-outline btn-sm" href="#/invoices/${esc(i.id)}">View</a>
-                ${isOwner && i.status === "cancelled" ? `<button class="btn btn-danger btn-sm" type="button" data-delete-inv="${esc(i.id)}">Delete</button>` : ""}
+                ${isOwner && !hasNotes(i) ? `<button class="btn btn-danger btn-sm" type="button" data-delete-inv="${esc(i.id)}">Delete</button>` : ""}
               </div></td>
             </tr>`).join("")}
           </tbody></table></div>` : `<div class="empty"><h3>No invoices found</h3><p>Invoices are issued from a confirmed order, or directly under <a href="#/offline-invoices">Offline Invoices</a>.</p></div>`;
@@ -180,16 +180,11 @@ async function renderList(el, ctx) {
     if (delBtn) {
       const inv = items.find(x => x.id === delBtn.dataset.deleteInv);
       if (!inv) return;
-      const ok = await confirmDialog({
-        title: `Delete cancelled invoice ${inv.invoiceNo}?`,
-        message: "This permanently removes the cancelled invoice record and cannot be undone.",
-        confirmText: "Delete permanently",
-        danger: true
-      });
-      if (!ok) return;
+      const reason = await confirmDeleteInvoice(inv);
+      if (reason === false) return;
       try {
-        await api.del(`/admin/invoices/${encodeURIComponent(inv.id)}`);
-        toast("Cancelled invoice deleted.", "success");
+        await api.del(`/admin/invoices/${encodeURIComponent(inv.id)}`, { reason });
+        toast(`Invoice ${inv.invoiceNo} deleted.`, "success");
         renderList(el, ctx);
       } catch (error) { toastError(error); }
       return;
@@ -275,11 +270,12 @@ export async function renderDetail(el, ctx, id, { back = "invoices", backLabel =
   el.innerHTML = `
     <div class="page-head">
       <div><a href="#/${esc(back)}" class="muted small">← ${esc(backLabel)}</a><h1>${esc(inv.documentTitle)} ${esc(inv.invoiceNo)}</h1>
-        <p>${active ? paymentBadge(inv.paymentStatus) : '<span class="badge red">Cancelled</span>'} · ${origin} · Issued ${date(inv.issuedAt, true)}</p></div>
+        <p>${active ? paymentBadge(inv.paymentStatus) : '<span class="badge red">Cancelled</span>'} · ${origin} · Issued ${date(inv.issuedAt, true)}${inv.editVersion ? ` · <span class="badge blue">Edited ${date(inv.lastEditedAt, true)}</span>` : ""}</p></div>
       <div class="page-actions no-print">
         <button class="btn btn-outline" type="button" id="pdf-btn">${icons.download}Download PDF</button>
         <button class="btn btn-outline" type="button" id="print-btn">${icons.print}Print</button>
-        ${!active && ctx.admin?.role === "owner" ? '<button class="btn btn-danger" type="button" id="del-inv-btn">Delete invoice</button>' : ""}
+        ${ctx.admin?.role === "owner" && canEdit(inv) ? '<button class="btn btn-primary" type="button" id="edit-inv-btn">Edit invoice</button>' : ""}
+        ${ctx.admin?.role === "owner" && !hasNotes(inv) ? '<button class="btn btn-danger" type="button" id="del-inv-btn">Delete invoice</button>' : ""}
       </div>
     </div>
 
@@ -323,11 +319,12 @@ export async function renderDetail(el, ctx, id, { back = "invoices", backLabel =
         </section>
 
         ${correctionPanels(inv, ctx)}
+        ${editHistoryPanel(inv)}
 
         ${(inv.correctionVersion || 0) === 0 && !(inv.refunds || []).length ? `
         <section class="card card-pad">
           <h2>${canCorrect(inv) ? "Cancel invoice" : "Corrections"}</h2>
-          <p class="muted small" style="margin-top:0">Issued invoices are never edited. ${canCorrect(inv)
+          <p class="muted small" style="margin-top:0">${ctx.admin?.role === "owner" ? "Use <strong>Edit invoice</strong> at the top to change products, prices or customer details directly. " : ""}${canCorrect(inv)
             ? "This invoice has payments, so correct it with <strong>Make correction</strong> above. Cancelling is only possible after voiding every payment."
             : `To correct an unpaid invoice, cancel it with a reason and ${offline ? "create a corrected offline invoice. Cancelling puts any deducted stock back." : "issue a new invoice from the order."}`}</p>
           <button class="btn btn-danger btn-block" type="button" id="cancel-btn" ${inv.amountPaid > 0 ? "disabled" : ""}>Cancel invoice</button>
@@ -485,17 +482,14 @@ export async function renderDetail(el, ctx, id, { back = "invoices", backLabel =
     catch (error) { toastError(error); }
   });
 
+  el.querySelector("#edit-inv-btn")?.addEventListener("click", () => openCorrectionModal(inv, ctx, reload, { mode: "edit" }));
+
   el.querySelector("#del-inv-btn")?.addEventListener("click", async () => {
-    const ok = await confirmDialog({
-      title: `Delete cancelled invoice ${inv.invoiceNo}?`,
-      message: "This permanently removes the cancelled invoice record and cannot be undone.",
-      confirmText: "Delete permanently",
-      danger: true
-    });
-    if (!ok) return;
+    const reason = await confirmDeleteInvoice(inv);
+    if (reason === false) return;
     try {
-      await api.del(`/admin/invoices/${encodeURIComponent(inv.id)}`);
-      toast("Cancelled invoice deleted.", "success");
+      await api.del(`/admin/invoices/${encodeURIComponent(inv.id)}`, { reason });
+      toast(`Invoice ${inv.invoiceNo} deleted.`, "success");
       ctx.navigate(back);
     } catch (error) { toastError(error); }
   });

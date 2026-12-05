@@ -203,7 +203,8 @@ add("GET", "/admin/invoices", ({ query }) => invoices.listInvoices({
   limit: query.get("limit"), before: query.get("before") || undefined
 }), A);
 add("GET", "/admin/invoices/:id", ({ params }) => invoices.getInvoice(params.id), A);
-add("DELETE", "/admin/invoices/:id", ({ params, admin }) => invoices.deleteInvoice(params.id, admin), OWNER);
+// Any invoice, active or cancelled (owner only). A full copy is kept in deletedInvoices.
+add("DELETE", "/admin/invoices/:id", ({ params, body, admin }) => corrections.deleteInvoice(params.id, body, admin), OWNER);
 add("GET", "/admin/invoices/:id/pdf", async ({ params, res }) => {
   const { invoice, buffer } = await invoicePdf(params.id);
   sendPdf(res, buffer, pdfName(invoice));
@@ -220,6 +221,9 @@ add("POST", "/admin/payments/:id/void", ({ params, body, admin }) => invoices.vo
 // Post-payment corrections (credit / debit notes), refunds and stock returns.
 // Financial corrections and refunds are owner-only; staff can view them and
 // receive returned goods (an inventory task, like other stock changes).
+// Direct edit of an issued invoice (owner only); the previous version is kept.
+add("POST", "/admin/invoices/:id/edit/preview", ({ params, body }) => corrections.previewEdit(params.id, body), OWNER);
+add("POST", "/admin/invoices/:id/edit", ({ params, body, admin }) => corrections.editInvoice(params.id, body, admin), OWNER);
 add("POST", "/admin/invoices/:id/corrections/preview", ({ params, body }) => corrections.previewCorrection(params.id, body), OWNER);
 add("POST", "/admin/invoices/:id/corrections", ({ params, body, admin }) => corrections.createCorrection(params.id, body, admin), OWNER);
 add("GET", "/admin/corrections/:id", ({ params }) => corrections.getCorrection(params.id), A);

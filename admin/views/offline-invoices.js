@@ -9,6 +9,7 @@ import {
 import { isValidPhone, normalizePhone } from "../../shared/constants.js";
 import { lineEditor, stateOptions } from "./orders.js";
 import { renderDetail } from "./invoices.js";
+import { confirmDeleteInvoice, hasNotes } from "./corrections.js";
 
 export async function render(el, ctx) {
   const [id] = ctx.params;
@@ -89,7 +90,7 @@ async function renderList(el, ctx) {
               <td data-label="Date" class="nowrap">${date(i.issuedAt, true)}</td>
               <td data-label="Actions" class="right"><div style="display:inline-flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
                 <a class="btn btn-outline btn-sm" href="#/offline-invoices/${esc(i.id)}">View</a>
-                ${isOwner && i.status === "cancelled" ? `<button class="btn btn-danger btn-sm" type="button" data-delete-inv="${esc(i.id)}">Delete</button>` : ""}
+                ${isOwner && !hasNotes(i) ? `<button class="btn btn-danger btn-sm" type="button" data-delete-inv="${esc(i.id)}">Delete</button>` : ""}
               </div></td>
             </tr>`;
           }).join("")}
@@ -112,16 +113,11 @@ async function renderList(el, ctx) {
     if (delBtn) {
       const inv = items.find(x => x.id === delBtn.dataset.deleteInv);
       if (!inv) return;
-      const ok = await confirmDialog({
-        title: `Delete cancelled invoice ${inv.invoiceNo}?`,
-        message: "This permanently removes the cancelled invoice record and cannot be undone.",
-        confirmText: "Delete permanently",
-        danger: true
-      });
-      if (!ok) return;
+      const reason = await confirmDeleteInvoice(inv);
+      if (reason === false) return;
       try {
-        await api.del(`/admin/invoices/${encodeURIComponent(inv.id)}`);
-        toast("Cancelled invoice deleted.", "success");
+        await api.del(`/admin/invoices/${encodeURIComponent(inv.id)}`, { reason });
+        toast(`Invoice ${inv.invoiceNo} deleted.`, "success");
         renderList(el, ctx);
       } catch (error) { toastError(error); }
       return;

@@ -118,7 +118,7 @@ export function correctionPanels(inv, ctx) {
       ${reconciliationHtml(b)}
       ${canCorrect(inv) ? (owner
         ? `<button class="btn btn-primary btn-block" style="margin-top:14px" type="button" id="correct-btn">Make correction</button>
-           <p class="muted small" style="margin:8px 0 0">Add or cancel products, change quantities, prices, discounts or GST rates. The invoice is never edited: a linked credit or debit note is issued.</p>`
+           <p class="muted small" style="margin:8px 0 0">Add or cancel products, change quantities, prices, discounts or GST rates with a linked credit or debit note. The invoice itself stays as issued (use Edit invoice to change it directly).</p>`
         : '<p class="muted small" style="margin:12px 0 0">Only the owner can correct a paid invoice.</p>') : ""}
     </section>
 
@@ -191,6 +191,48 @@ export function bindCorrectionPanels(el, inv, ctx, reload) {
     try { await api.post(`/admin/stock-returns/${encodeURIComponent(ret.id)}/receive`, { outcome, note }); toast("Return recorded.", "success"); reload(); }
     catch (error) { toastError(error); }
   }));
+}
+
+/* =========================================================
+   EDIT / DELETE (owner)
+========================================================= */
+
+// Invoices with credit / debit notes are changed only by further notes.
+export const hasNotes = inv => (inv?.correctionVersion || 0) > 0 || Boolean(inv?.creditTotal || inv?.debitTotal);
+export const canEdit = inv => inv?.status === "issued" && !hasNotes(inv);
+
+export function editHistoryPanel(inv) {
+  const list = [...(inv.revisions || [])].reverse();
+  if (!list.length) return "";
+  return `
+    <section class="card card-pad" id="edit-history-card">
+      <h2>Edit history</h2>
+      <ul class="timeline">${list.map(r => `<li><span>
+        <strong>Edit ${r.version}</strong> · ${date(r.createdAt, true)} · ${esc(r.createdBy?.email || "")}<br>
+        <span class="small">${esc(r.reason)}</span><br>
+        ${(r.changes || []).map(ch => `<span class="muted small">${esc(ch.sku)}: ${["added", "cancelled"].includes(ch.type) ? "" : `${esc(changeLabel(ch.type))} — `}${esc(ch.description)}</span>`).join("<br>")}
+        ${Object.keys(r.customerChanges || {}).length ? `<br><span class="muted small">Customer details: ${Object.entries(r.customerChanges).map(([k, v]) => `${esc(k)} “${esc(v.from)}” → “${esc(v.to)}”`).join("; ")}</span>` : ""}
+        <br><span class="small">${money(r.before?.totals?.grandTotal)} → <strong>${money(r.after?.totals?.grandTotal)}</strong></span>
+      </span></li>`).join("")}</ul>
+    </section>`;
+}
+
+// Resolves to the reason, or false when the owner backs out.
+export function confirmDeleteInvoice(inv) {
+  const active = inv.status === "issued";
+  const paid = (inv.amountPaid || 0) > 0;
+  const effects = active ? [
+    paid ? `The ${money(inv.amountPaid)} of recorded payments is marked void.` : "",
+    inv.orderId ? "The order is released so a new invoice can be issued from it." : "Stock this sale still has out is put back.",
+    "A full copy is kept in the audit records."
+  ].filter(Boolean) : ["A copy is kept in the audit records."];
+  return confirmDialog({
+    title: `Delete invoice ${esc(inv.invoiceNo)}?`,
+    message: `<span style="display:block;margin-bottom:8px">The invoice disappears from the invoice list. This cannot be undone.</span>${effects.map(t => `<span style="display:block">• ${t}</span>`).join("")}`,
+    confirmText: "Delete invoice",
+    danger: true,
+    input: { label: "Reason for deleting", required: true, min: 3, requiredMessage: "Enter a reason (at least 3 characters)." }
+  });
 }
 
 /* =========================================================
@@ -278,12 +320,17 @@ const STOCK_TEXT = {
   none: (s) => (s.tracked ? "no stock change" : "stock not counted for this product")
 };
 
-export async function openCorrectionModal(inv, ctx, onDone) {
+// mode "correction": linked credit / debit notes (paid invoices).
+// mode "edit": the owner rewrites the invoice itself; the old version is kept.
+export async function openCorrectionModal(inv, ctx, onDone, { mode = "correction" } = {}) {
+  const edit = mode === "edit";
   let products;
   try { products = await api.get("/admin/products"); } catch (error) { return toastError(error); }
   const id = requestId();
   const gst = inv.taxSnapshot?.mode === "gst";
-  const latest = (inv.corrections || []).find(c => c.id === inv.latestCorrectionId);
+  const base = `/admin/invoices/${encodeURIComponent(inv.id)}/${edit ? "edit" : "corrections"}`;
+  const customerKeys = ["name", "business", "email", "billingAddress", "shippingAddress", ...(edit ? ["gstin"] : [])];
+  const latest = edit ? null : (inv.corrections || []).find(c => c.id === inv.latestCorrectionId);
   const current = (latest ? latest.after.lines : inv.lines).map(l => ({ ...l }));
   const customer = latest ? latest.after.customer : inv.customer || {};
   const bySku = new Map(products.map(p => [p.sku, p]));
@@ -293,10 +340,12 @@ export async function openCorrectionModal(inv, ctx, onDone) {
   const adds = [];
 
   const modal = openModal({
-    title: `Correct invoice ${inv.invoiceNo}`,
+    title: `${edit ? "Edit" : "Correct"} invoice ${inv.invoiceNo}`,
     size: "wide",
     body: `<form id="corr-form" novalidate>
-      <p class="notice" style="margin-top:0">The issued invoice stays exactly as it is. Saving issues a linked <strong>credit note</strong> for any reduction and a <strong>debit note</strong> for any increase. No money is marked as refunded or collected by a correction.</p>
+      ${edit
+        ? `<p class="notice warn" style="margin-top:0">Saving <strong>changes this invoice</strong> (same number). The previous version is kept in the edit history. Payments already recorded stay; if the new total is lower than what was paid, the difference becomes a refund due.</p>`
+        : `<p class="notice" style="margin-top:0">The issued invoice stays exactly as it is. Saving issues a linked <strong>credit note</strong> for any reduction and a <strong>debit note</strong> for any increase. No money is marked as refunded or collected by a correction.</p>`}
       <h3 style="margin:14px 0 8px">Products on the invoice</h3>
       <div class="table-wrap"><table class="table" id="corr-lines"></table></div>
       <div style="margin-top:12px">
@@ -304,22 +353,23 @@ export async function openCorrectionModal(inv, ctx, onDone) {
         <input class="input" id="corr-picker" placeholder="Search by name or SKU" autocomplete="off">
         <div class="picker-results" id="corr-results" hidden></div>
       </div>
-      <details style="margin-top:16px"><summary style="cursor:pointer;font-weight:600">Correct customer details</summary>
-        <p class="muted small">Shown on the credit / debit note. GSTIN and place of supply cannot be changed by a correction.</p>
+      <details style="margin-top:16px"><summary style="cursor:pointer;font-weight:600">${edit ? "Edit" : "Correct"} customer details</summary>
+        <p class="muted small">${edit ? "Printed on the invoice. The place of supply cannot be changed." : "Shown on the credit / debit note. GSTIN and place of supply cannot be changed by a correction."}</p>
         <div class="form-grid">
           ${field({ name: "customer.name", label: "Customer name", value: customer.name || "", required: true })}
           ${field({ name: "customer.business", label: "Business name", value: customer.business || "" })}
           ${field({ name: "customer.email", label: "Email", value: customer.email || "", type: "email" })}
           ${field({ name: "customer.billingAddress", label: "Billing address", value: customer.billingAddress || "", type: "textarea", full: true })}
           ${field({ name: "customer.shippingAddress", label: "Shipping address", value: customer.shippingAddress || "", type: "textarea", full: true })}
+          ${edit ? field({ name: "customer.gstin", label: "Customer GSTIN", value: customer.gstin || "", attrs: 'maxlength="15"' }) : ""}
         </div>
       </details>
-      <div class="form-grid" style="margin-top:16px">${field({ name: "reason", label: "Reason for correction", type: "textarea", required: true, full: true, attrs: 'maxlength="500" rows="2"', hint: "Recorded on the note and in the correction history." })}</div>
+      <div class="form-grid" style="margin-top:16px">${field({ name: "reason", label: edit ? "Reason for editing" : "Reason for correction", type: "textarea", required: true, full: true, attrs: 'maxlength="500" rows="2"', hint: edit ? "Recorded in the edit history and the audit log." : "Recorded on the note and in the correction history." })}</div>
       <h3 style="margin:16px 0 8px">Financial effect</h3>
       <div id="corr-preview"><p class="muted">Make a change to see the effect.</p></div>
       <div class="notice error" id="corr-error" hidden style="margin-top:12px"></div>
     </form>`,
-    foot: '<button class="btn btn-outline" type="button" data-close>Cancel</button><button class="btn btn-primary" type="submit" form="corr-form" id="corr-save" disabled>Review & save correction</button>'
+    foot: '<button class="btn btn-outline" type="button" data-close>Cancel</button><button class="btn btn-primary" type="submit" form="corr-form" id="corr-save" disabled>${edit ? "Review & save changes" : "Review & save correction"}</button>'
   });
   const form = modal.$("#corr-form");
 
@@ -374,7 +424,7 @@ export async function openCorrectionModal(inv, ctx, onDone) {
     });
     const f = form.elements;
     const proposed = {};
-    for (const k of ["name", "business", "email", "billingAddress", "shippingAddress"]) {
+    for (const k of customerKeys) {
       const value = f[`customer.${k}`].value.trim();
       if (value !== (customer[k] || "")) proposed[k] = value;
     }
@@ -398,10 +448,10 @@ export async function openCorrectionModal(inv, ctx, onDone) {
       if (!payload.lines.length && !payload.add.length && !payload.customer) { box.innerHTML = '<p class="muted">Make a change to see the effect.</p>'; return; }
       box.innerHTML = '<div class="loading">Calculating…</div>';
       try {
-        const result = await api.post(`/admin/invoices/${encodeURIComponent(inv.id)}/corrections/preview`, payload);
+        const result = await api.post(`${base}/preview`, payload);
         if (mine !== seq) return;
         lastPreview = { payload, result };
-        box.innerHTML = previewHtml(result);
+        box.innerHTML = previewHtml(result, { edit });
         modal.$("#corr-save").disabled = false;
       } catch (error) {
         if (mine !== seq) return;
@@ -465,7 +515,14 @@ export async function openCorrectionModal(inv, ctx, onDone) {
     const reason = form.elements.reason.value.trim();
     if (reason.length < 5) return showFormErrors(form, { details: { fields: { reason: "Give a reason (at least 5 characters)." } } });
     const r = lastPreview.result.reconciliation;
-    const ok = await confirmDialog({
+    const ok = edit ? await confirmDialog({
+      title: `Save changes to invoice ${esc(inv.invoiceNo)}?`,
+      message: `<span style="display:block;margin-bottom:8px">Invoice total ${money(r.previousNetTotal)} → <strong>${money(r.correctedTotal)}</strong>.</span>
+        ${r.additionalPayable ? `<span style="display:block">Customer still owes <strong>${money(r.additionalPayable)}</strong>.</span>` : ""}
+        ${r.refundDue ? `<span style="display:block">${money(r.refundDue)} becomes <strong>refundable</strong>. It is not marked as refunded until you record the refund payment.</span>` : ""}
+        <span style="display:block;margin-top:8px" class="muted small">The invoice keeps its number. The previous version is saved in the edit history.</span>`,
+      confirmText: "Save changes"
+    }) : await confirmDialog({
       title: "Save this correction?",
       message: `<span style="display:block;margin-bottom:8px">Original amount ${money(r.originalTotal)}${r.previousNetTotal !== r.originalTotal ? ` (currently ${money(r.previousNetTotal)})` : ""}.</span>
         ${r.creditNoteTotal ? `<span style="display:block">Credit note: −${money(r.creditNoteTotal)}</span>` : ""}
@@ -480,9 +537,14 @@ export async function openCorrectionModal(inv, ctx, onDone) {
     const button = modal.$("#corr-save");
     setBusy(button, true);
     try {
-      const saved = await api.post(`/admin/invoices/${encodeURIComponent(inv.id)}/corrections`, {
-        ...lastPreview.payload, reason, confirm: true, requestId: id, expectedVersion: inv.correctionVersion || 0
+      const saved = await api.post(base, {
+        ...lastPreview.payload, reason, confirm: true, requestId: id, expectedVersion: (edit ? inv.editVersion : inv.correctionVersion) || 0
       });
+      if (edit) {
+        toast("Invoice updated.", "success");
+        modal.close();
+        return onDone?.();
+      }
       const notes = [saved.correction.creditNote, saved.correction.debitNote].filter(Boolean).map(n => n.noteNo).join(" and ");
       toast(notes ? `Correction saved. Issued ${notes}.` : "Correction saved.", "success");
       modal.close();
@@ -496,7 +558,7 @@ export async function openCorrectionModal(inv, ctx, onDone) {
   });
 }
 
-function previewHtml(p) {
+function previewHtml(p, { edit = false } = {}) {
   const r = p.reconciliation;
   const notes = [p.creditNote && ["Credit note", p.creditNote, "-"], p.debitNote && ["Debit note", p.debitNote, "+"]].filter(Boolean);
   return `
@@ -508,12 +570,12 @@ function previewHtml(p) {
         ${p.stock.length ? `<h4 style="margin:12px 0 6px">Stock</h4><ul class="small" style="margin:0;padding-left:18px">${p.stock.map(s => `<li>${esc(s.sku)}: ${esc(STOCK_TEXT[s.action](s))}</li>`).join("")}</ul>` : ""}
       </div>
       <dl class="totals">
-        <div><dt>Original invoice amount</dt><dd>${money(r.originalTotal)}</dd></div>
-        ${r.previousNetTotal !== r.originalTotal ? `<div><dt>After earlier corrections</dt><dd>${money(r.previousNetTotal)}</dd></div>` : ""}
-        <div><dt>Adjustment</dt><dd>${r.adjustment < 0 ? "−" : "+"}${money(Math.abs(r.adjustment))}</dd></div>
-        <div class="grand"><dt>Corrected total</dt><dd>${money(r.correctedTotal)}</dd></div>
+        <div><dt>${edit ? "Current invoice total" : "Original invoice amount"}</dt><dd>${money(edit ? r.previousNetTotal : r.originalTotal)}</dd></div>
+        ${!edit && r.previousNetTotal !== r.originalTotal ? `<div><dt>After earlier corrections</dt><dd>${money(r.previousNetTotal)}</dd></div>` : ""}
+        <div><dt>${edit ? "Change" : "Adjustment"}</dt><dd>${r.adjustment < 0 ? "−" : "+"}${money(Math.abs(r.adjustment))}</dd></div>
+        <div class="grand"><dt>${edit ? "New invoice total" : "Corrected total"}</dt><dd>${money(r.correctedTotal)}</dd></div>
         <div><dt>Already paid${r.refunded ? " (after refunds)" : ""}</dt><dd>${money(r.netPaid)}</dd></div>
-        <div><dt><strong>Additional amount payable</strong></dt><dd><strong>${money(r.additionalPayable)}</strong></dd></div>
+        <div><dt><strong>${edit ? "Balance due" : "Additional amount payable"}</strong></dt><dd><strong>${money(r.additionalPayable)}</strong></dd></div>
         <div><dt><strong>Refund due</strong></dt><dd><strong style="${r.refundDue ? "color:var(--danger)" : ""}">${money(r.refundDue)}</strong></dd></div>
       </dl>
     </div>`;
