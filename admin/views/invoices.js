@@ -6,7 +6,8 @@ import {
   confirmDialog, date, downloadBlob, errorState, esc, field, fromRupeesInput, icons, money, openModal,
   paymentBadge, phoneDisplay, selectField, setBusy, showFormErrors, toRupeesInput, toast, toastError
 } from "../ui.js";
-import { amountInWords, stateName } from "../../shared/pricing.js";
+import { amountInWords, invoiceBalance, stateName } from "../../shared/pricing.js";
+import { bindCorrectionPanels, canCorrect, correctionPanels } from "./corrections.js";
 import { INVOICE_THANK_YOU, PAYMENT_METHODS, balanceDueText, invoiceDate, invoiceTermsFor, isValidPhone, normalizePhone, separateShippingAddress } from "../../shared/constants.js";
 
 export async function render(el, ctx) {
@@ -25,6 +26,9 @@ export function invoiceHtml(inv) {
   const gst = inv.taxSnapshot?.mode === "gst";
   const lines = inv.lines || [];
   const terms = invoiceTermsFor(inv);
+  // Credit / debit notes adjust what is payable; the lines stay as issued.
+  const bal = invoiceBalance(inv);
+  const adjustments = inv.adjustments || [];
   return `
     <article class="invoice-sheet">
       <div class="inv-top"></div>
@@ -91,8 +95,12 @@ export function invoiceHtml(inv) {
           ${gst ? `<div><dt>Taxable amount</dt><dd>${money(t.taxable)}</dd></div>${t.cgst ? `<div><dt>CGST</dt><dd>${money(t.cgst)}</dd></div>` : ""}${t.sgst ? `<div><dt>SGST</dt><dd>${money(t.sgst)}</dd></div>` : ""}${t.igst ? `<div><dt>IGST</dt><dd>${money(t.igst)}</dd></div>` : ""}` : ""}
           ${t.roundOff ? `<div><dt>Round off</dt><dd>${t.roundOff > 0 ? "+" : "-"}${money(Math.abs(t.roundOff))}</dd></div>` : ""}
           <div class="grand"><dt>Grand total</dt><dd>${money(t.grandTotal)}</dd></div>
+          ${adjustments.map(a => `<div><dt>${a.type === "credit" ? "Credit note" : "Debit note"} ${esc(a.noteNo)}</dt><dd>${a.type === "credit" ? "-" : "+"}${money(a.amount)}</dd></div>`).join("")}
+          ${adjustments.length ? `<div><dt><strong>Net payable</strong></dt><dd><strong>${money(bal.netTotal)}</strong></dd></div>` : ""}
           <div><dt>Amount paid</dt><dd>${money(inv.amountPaid || 0)}</dd></div>
+          ${bal.refunded ? `<div><dt>Refunded</dt><dd>-${money(bal.refunded)}</dd></div>` : ""}
           <div><dt><strong>Balance due</strong></dt><dd><strong>${esc(balanceDueText(inv, money))}</strong></dd></div>
+          ${bal.refundDue ? `<div><dt>Refund due to customer</dt><dd>${money(bal.refundDue)}</dd></div>` : ""}
           ${inv.status !== "cancelled" && !inv.preview ? `<div><dt>Payment status</dt><dd>${paymentBadge(inv.paymentStatus)}</dd></div>` : ""}
         </dl>
       </div>
@@ -101,6 +109,7 @@ export function invoiceHtml(inv) {
         ${inv.notes ? `<div><h3>Notes</h3>${esc(inv.notes)}</div>` : ""}
         ${inv.terms ? `<div><h3>Additional terms</h3>${esc(inv.terms)}</div>` : ""}
         ${inv.replaces ? `<div><h3>Replaces</h3>This invoice replaces cancelled invoice ${esc(inv.replaces.invoiceNo)}.</div>` : ""}
+        ${adjustments.length ? `<div><h3>Adjustments</h3>Adjusted by ${adjustments.map(a => `${a.type === "credit" ? "credit" : "debit"} note ${esc(a.noteNo)} (${invoiceDate(a.at)})`).join(", ")}. The items above are as originally issued.</div>` : ""}
       </div>
       <section class="inv-terms" aria-label="${esc(terms.title)}">
         <h3>${esc(terms.title)}</h3>
@@ -123,7 +132,7 @@ async function renderList(el, ctx) {
   const pay = ctx.query.get("paymentStatus") || "";
   const q = ctx.query.get("q") || "";
   el.innerHTML = `
-    <div class="page-head"><div><h1>Invoices</h1><p>Issued invoices cannot be edited. Corrections are made by cancelling and re-issuing.</p></div></div>
+    <div class="page-head"><div><h1>Invoices</h1><p>Issued invoices cannot be edited. Unpaid invoices are corrected by cancelling and re-issuing; paid invoices with linked credit / debit notes.</p></div></div>
     <div class="toolbar">
       <form id="search-form" class="grow" style="display:flex;gap:8px"><input class="input" type="search" name="q" value="${esc(q)}" placeholder="Invoice number (OSS/2026-27/0001) or order number" aria-label="Search invoices"><button class="btn btn-outline" type="submit">Search</button></form>
       <select class="select" id="pay" style="width:auto" aria-label="Payment status"><option value="">All invoices</option><option value="unpaid">Unpaid</option><option value="partial">Partially paid</option><option value="paid">Paid</option></select>
@@ -149,7 +158,7 @@ async function renderList(el, ctx) {
               <td data-label="Customer">${esc(i.customer?.name)}</td>
               <td data-label="Order">${isOffline(i) ? '<span class="badge gold">Offline</span>' : esc(i.orderNo)}</td>
               <td data-label="Total" class="right num">${money(i.totals?.grandTotal)}</td>
-              <td data-label="Balance" class="right num">${i.status === "cancelled" ? "—" : money(i.balanceDue)}</td>
+              <td data-label="Balance" class="right num">${i.status === "cancelled" ? "—" : i.refundDue ? `<span class="badge red">Refund due ${money(i.refundDue)}</span>` : money(i.balanceDue)}</td>
               <td data-label="Payment">${i.status === "cancelled" ? "—" : paymentBadge(i.paymentStatus)}</td>
               <td data-label="Date" class="nowrap">${date(i.issuedAt)}</td>
               <td data-label="Actions" class="right"><div style="display:inline-flex;gap:6px;flex-wrap:wrap;justify-content:flex-end">
@@ -299,20 +308,31 @@ export async function renderDetail(el, ctx, id, { back = "invoices", backLabel =
         <section class="card card-pad">
           <h2>Payments</h2>
           <dl class="totals" style="margin-bottom:12px">
-            <div><dt>Grand total</dt><dd>${money(inv.totals.grandTotal)}</dd></div>
+            <div><dt>${inv.balance.netTotal !== inv.totals.grandTotal ? "Original total" : "Grand total"}</dt><dd>${money(inv.totals.grandTotal)}</dd></div>
+            ${inv.balance.netTotal !== inv.totals.grandTotal ? `<div><dt>Corrected total</dt><dd>${money(inv.balance.netTotal)}</dd></div>` : ""}
             <div><dt>Paid</dt><dd>${money(inv.amountPaid)}</dd></div>
+            ${inv.balance.refunded ? `<div><dt>Refunded</dt><dd>-${money(inv.balance.refunded)}</dd></div>` : ""}
             <div class="grand"><dt>Balance due</dt><dd>${money(inv.balanceDue)}</dd></div>
           </dl>
           ${inv.payments.length ? `<ul class="timeline" style="margin-bottom:12px">${inv.payments.map(p => `<li><span>${p.status === "void" ? "<s>" : ""}<strong>${money(p.amount)}</strong> · ${esc(PAYMENT_METHODS[p.method] || p.method)} · ${esc(p.date)}${p.status === "void" ? "</s> <span class=\"badge red\">Void</span>" : ""}<br><span class="muted small">${esc(p.reference || "")}${p.note ? ` ${esc(p.note)}` : ""} · ${esc(p.recordedBy?.email || "")}</span>${p.status !== "void" && ctx.admin.role === "owner" ? ` <button class="btn btn-ghost btn-sm" type="button" data-void="${esc(p.id)}">Void</button>` : ""}</span></li>`).join("")}</ul>` : ""}
-          ${inv.balanceDue > 0 ? '<button class="btn btn-primary btn-block" type="button" id="pay-btn">Record payment</button>' : '<p class="notice success" style="margin:0">Fully paid.</p>'}
+          ${inv.balanceDue > 0
+            ? `<button class="btn btn-primary btn-block" type="button" id="pay-btn">${inv.balance.adjustment > 0 && inv.amountPaid > 0 ? "Collect additional payment" : "Record payment"}</button>`
+            : inv.balance.refundDue > 0
+              ? '<p class="notice warn" style="margin:0">Overpaid after correction — see Refund status.</p>'
+              : '<p class="notice success" style="margin:0">Fully paid.</p>'}
         </section>
 
+        ${correctionPanels(inv, ctx)}
+
+        ${(inv.correctionVersion || 0) === 0 && !(inv.refunds || []).length ? `
         <section class="card card-pad">
-          <h2>Corrections</h2>
-          <p class="muted small" style="margin-top:0">Issued invoices are never edited. To correct one, cancel it with a reason and ${offline ? "create a corrected offline invoice. Cancelling puts any deducted stock back." : "issue a new invoice from the order."}</p>
+          <h2>${canCorrect(inv) ? "Cancel invoice" : "Corrections"}</h2>
+          <p class="muted small" style="margin-top:0">Issued invoices are never edited. ${canCorrect(inv)
+            ? "This invoice has payments, so correct it with <strong>Make correction</strong> above. Cancelling is only possible after voiding every payment."
+            : `To correct an unpaid invoice, cancel it with a reason and ${offline ? "create a corrected offline invoice. Cancelling puts any deducted stock back." : "issue a new invoice from the order."}`}</p>
           <button class="btn btn-danger btn-block" type="button" id="cancel-btn" ${inv.amountPaid > 0 ? "disabled" : ""}>Cancel invoice</button>
           ${inv.amountPaid > 0 ? '<p class="muted small">Void the recorded payments before cancelling.</p>' : ""}
-        </section>` : `
+        </section>` : ""}` : `
         <section class="card card-pad"><h2>Cancelled</h2><p>${esc(inv.cancelReason || "")}</p><p class="muted small">Cancelled ${date(inv.cancelledAt, true)} by ${esc(inv.cancelledBy?.email || "")}</p>${offline
           ? `<a class="btn btn-primary btn-block" href="#/offline-invoices/new?from=${encodeURIComponent(inv.id)}">Create corrected invoice</a>`
           : `<a class="btn btn-outline btn-block" href="#/orders/${esc(inv.orderId)}">Go to order</a>`}</section>`}
@@ -341,6 +361,8 @@ export async function renderDetail(el, ctx, id, { back = "invoices", backLabel =
   el.querySelector("#print-btn").addEventListener("click", () => { recordEvent({ type: "print" }); window.print(); });
 
   if (!active) return;
+
+  bindCorrectionPanels(el, inv, ctx, reload);
 
   const openWhatsAppChat = async (blob, link) => {
     downloadBlob(blob, filename);

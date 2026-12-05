@@ -24,7 +24,7 @@ export async function getDashboard({ from, to } = {}) {
   const start = istDayStart(fromText);
   const end = new Date(istDayStart(toText).getTime() + 86400000);
 
-  const [productSnap, pending, confirmed, processing, dispatched, sales, outstanding, recent] = await Promise.all([
+  const [productSnap, pending, confirmed, processing, dispatched, sales, adjustments, outstanding, recent] = await Promise.all([
     db().collection("products").get(),
     countWhere("status", "pending"),
     countWhere("status", "confirmed"),
@@ -35,6 +35,12 @@ export async function getDashboard({ from, to } = {}) {
       .where("issuedAt", ">=", Timestamp.fromDate(start))
       .where("issuedAt", "<", Timestamp.fromDate(end))
       .aggregate({ total: AggregateField.sum("totals.grandTotal"), count: AggregateField.count() })
+      .get(),
+    // Credit notes (negative) and debit notes (positive) issued in the period.
+    db().collection("adjustmentNotes")
+      .where("issuedAt", ">=", Timestamp.fromDate(start))
+      .where("issuedAt", "<", Timestamp.fromDate(end))
+      .aggregate({ total: AggregateField.sum("signedTotal") })
       .get(),
     db().collection("invoices")
       .where("status", "==", "issued")
@@ -74,7 +80,11 @@ export async function getDashboard({ from, to } = {}) {
       toFulfil: confirmed + processing,
       dispatched
     },
-    sales: { total: sales.data().total || 0, invoices: sales.data().count || 0 },
+    sales: {
+      total: (sales.data().total || 0) + (adjustments.data().total || 0),
+      invoices: sales.data().count || 0,
+      adjustments: adjustments.data().total || 0
+    },
     outstanding: { total: outstanding.data().total || 0, invoices: outstanding.data().count || 0 },
     recentOrders: recent.docs.map(doc => ({
       id: doc.id,

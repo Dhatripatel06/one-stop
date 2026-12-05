@@ -82,6 +82,14 @@
         { "fieldPath": "productId", "order": "ASCENDING" },
         { "fieldPath": "at", "order": "DESCENDING" }
       ]
+    },
+    {
+      "collectionGroup": "adjustmentNotes",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "issuedAt", "order": "ASCENDING" },
+        { "fieldPath": "signedTotal", "order": "ASCENDING" }
+      ]
     }
   ],
   "fieldOverrides": []

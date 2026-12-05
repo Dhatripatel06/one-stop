@@ -286,7 +286,11 @@ export async function getOrder(id) {
     ...orderView(snap),
     items: items.docs.map(doc => ({ id: doc.id, ...doc.data() })),
     invoices: invoices.docs
-      .map(doc => ({ id: doc.id, invoiceNo: doc.get("invoiceNo"), status: doc.get("status"), issuedAt: iso(doc.get("issuedAt")), grandTotal: doc.get("totals")?.grandTotal }))
+      .map(doc => ({
+        id: doc.id, invoiceNo: doc.get("invoiceNo"), status: doc.get("status"), issuedAt: iso(doc.get("issuedAt")), grandTotal: doc.get("totals")?.grandTotal,
+        netTotal: doc.get("netTotal") ?? doc.get("totals")?.grandTotal, amountPaid: doc.get("amountPaid") || 0,
+        balanceDue: doc.get("balanceDue"), refundDue: doc.get("refundDue") || 0, correctionVersion: doc.get("correctionVersion") || 0
+      }))
       .sort((a, b) => String(b.issuedAt).localeCompare(String(a.issuedAt)))
   };
 }
@@ -532,7 +536,8 @@ export async function transitionOrder(id, input, admin) {
       const directEntries = [];
       items.forEach((item, i) => {
         const productSnap = productSnaps[i];
-        if (!productSnap.exists) return;
+        // Lines cancelled by an invoice correction (qty 0) have nothing to dispatch.
+        if (!productSnap.exists || !(item.qty > 0)) return;
         const entry = { ref: productSnap.ref, data: productSnap.data(), qty: item.qty, item };
         if (item.reservedQty > 0) reservedEntries.push({ ...entry, reserved: item.reservedQty });
         // Stock tracking started after confirmation: deduct directly, if available.

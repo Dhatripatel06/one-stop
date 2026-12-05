@@ -12,6 +12,7 @@ import * as categories from "./categories.js";
 import * as inventory from "./inventory.js";
 import * as orders from "./orders.js";
 import * as invoices from "./invoices.js";
+import * as corrections from "./corrections.js";
 import * as customers from "./customers.js";
 import * as dashboard from "./dashboard.js";
 import * as settings from "./settings.js";
@@ -19,7 +20,7 @@ import * as csv from "./csv.js";
 import * as admins from "./admins.js";
 import * as imageAssets from "./image-assets.js";
 import { isConfigured as cloudinaryConfigured } from "./cloudinary.js";
-import { renderInvoicePdf } from "./invoice-pdf.js";
+import { renderInvoicePdf, renderNotePdf } from "./invoice-pdf.js";
 
 /* ---------------------------------------------------------
    PUBLIC CONFIG
@@ -215,6 +216,22 @@ add("POST", "/admin/invoices/:id/share-link", async ({ params, body, req }) => {
 }, A);
 add("POST", "/admin/invoices/:id/share-events", ({ params, body, admin }) => invoices.recordShareEvent(params.id, body, admin), A);
 add("POST", "/admin/payments/:id/void", ({ params, body, admin }) => invoices.voidPayment(params.id, body, admin), OWNER);
+
+// Post-payment corrections (credit / debit notes), refunds and stock returns.
+// Financial corrections and refunds are owner-only; staff can view them and
+// receive returned goods (an inventory task, like other stock changes).
+add("POST", "/admin/invoices/:id/corrections/preview", ({ params, body }) => corrections.previewCorrection(params.id, body), OWNER);
+add("POST", "/admin/invoices/:id/corrections", ({ params, body, admin }) => corrections.createCorrection(params.id, body, admin), OWNER);
+add("GET", "/admin/corrections/:id", ({ params }) => corrections.getCorrection(params.id), A);
+add("GET", "/admin/notes/:id", ({ params }) => corrections.getNote(params.id), A);
+add("GET", "/admin/notes/:id/pdf", async ({ params, res }) => {
+  const note = await corrections.getNote(params.id);
+  sendPdf(res, await renderNotePdf(note), `${note.noteNo.replace(/[^A-Za-z0-9-]+/g, "-")}.pdf`);
+}, A);
+add("POST", "/admin/invoices/:id/refunds", ({ params, body, admin }) => corrections.createRefund(params.id, body, admin), OWNER);
+add("POST", "/admin/refunds/:id/complete", ({ params, body, admin }) => corrections.completeRefund(params.id, body, admin), OWNER);
+add("POST", "/admin/refunds/:id/cancel", ({ params, body, admin }) => corrections.cancelRefund(params.id, body, admin), OWNER);
+add("POST", "/admin/stock-returns/:id/receive", ({ params, body, admin }) => corrections.receiveStockReturn(params.id, body, admin), A);
 
 add("GET", "/admin/customers", ({ query }) => customers.listCustomers({ q: query.get("q") || "" }), A);
 add("POST", "/admin/customers", ({ body, admin }) => customers.createCustomer(body, admin), A);

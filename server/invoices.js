@@ -3,9 +3,12 @@
    - Issued only for confirmed (or later) orders — never for quotations.
    - Numbers are sequential per Indian financial year, from a
      transactional counter: OSS/2026-27/0001.
-   - Issued invoices are immutable. Lines and totals are never updated;
-     a correction means cancelling and issuing a new invoice.
-   - Only payment fields, share status and cancellation can change.
+   - Issued invoices are immutable. Lines and totals are never updated.
+     Unpaid invoices are corrected by cancelling and issuing a new one.
+     Once a payment is recorded, corrections are linked credit / debit
+     notes (see corrections.js); the invoice itself is never rewritten.
+   - Only payment / refund / adjustment summary fields, share status and
+     cancellation can change.
    - Offline (walk-in) invoices are issued directly from the admin panel,
      without an order: source "offline", orderId/orderNo null. They use the
      same counter, so online and offline invoices share one number sequence.
@@ -17,12 +20,13 @@ import { Validator } from "./validate.js";
 import { HttpError, badRequest, conflict, notFound } from "./http.js";
 import { auditEntry, auditRef } from "./audit.js";
 import { actorOf } from "./auth.js";
-import { computeTotals, paymentStatus } from "../shared/pricing.js";
+import { balanceFields, computeTotals, invoiceBalance } from "../shared/pricing.js";
 import { INVOICEABLE_STATUSES, INVOICE_TERMS, PAYMENT_METHODS } from "../shared/constants.js";
 import { getSettings, taxContext } from "./settings.js";
 import { buildItems, parseItems, readProductsBySku, validateOrderable } from "./orders.js";
 import { customerUpsert, parseCustomer } from "./customers.js";
 import { restoreSaleInTx, sellInTx } from "./inventory.js";
+import { invoiceRecords } from "./corrections.js";
 
 const invoices = () => db().collection("invoices");
 const payments = () => db().collection("payments");
@@ -366,6 +370,10 @@ export async function cancelInvoice(id, input, admin) {
     if ((invoice.amountPaid || 0) > 0) {
       throw conflict("Payments are recorded against this invoice. Void those payments before cancelling it.");
     }
+    // Credit / debit notes and refunds refer to this invoice; it must stay active.
+    if ((invoice.correctionVersion || 0) > 0 || (invoice.refundedAmount || 0) > 0 || (invoice.refundPending || 0) > 0) {
+      throw conflict("This invoice has credit / debit notes or refunds linked to it, so it cannot be cancelled. Make further changes with a correction.");
+    }
 
     tx.update(ref, {
       status: "cancelled",
@@ -423,7 +431,8 @@ export async function recordPayment(invoiceId, input, admin) {
     const customer = customerRef ? await tx.get(customerRef) : null;
 
     if (invoice.status !== "issued") throw conflict("Payments can only be recorded on an active invoice.");
-    if (amount > invoice.balanceDue) {
+    // Balance after any credit / debit notes and refunds.
+    if (amount > invoiceBalance(invoice).balanceDue) {
       throw badRequest("Amount is more than the balance due.", { fields: { amount: "Amount is more than the balance due." } });
     }
 
@@ -433,11 +442,7 @@ export async function recordPayment(invoiceId, input, admin) {
       amount, method, reference, note, date, status: "recorded",
       recordedAt: FieldValue.serverTimestamp(), recordedBy: actor
     });
-    tx.update(ref, {
-      amountPaid,
-      balanceDue: invoice.totals.grandTotal - amountPaid,
-      paymentStatus: paymentStatus(invoice.totals.grandTotal, amountPaid)
-    });
+    tx.update(ref, { amountPaid, ...balanceFields({ ...invoice, amountPaid }) });
     if (customer?.exists) tx.update(customerRef, { totalPaid: FieldValue.increment(amount) });
     tx.set(auditRef(), auditEntry(actor, "payment.record", "invoice", invoiceId, { invoiceNo: invoice.invoiceNo, amount, method }));
   });
@@ -464,13 +469,12 @@ export async function voidPayment(paymentId, input, admin) {
     if (payment.status === "void") throw conflict("This payment is already void.");
 
     const invoice = snap.data();
+    if ((invoice.refundPending || 0) > 0) {
+      throw conflict("A refund is pending on this invoice. Complete or cancel it before voiding a payment.");
+    }
     const amountPaid = Math.max(0, (invoice.amountPaid || 0) - payment.amount);
     tx.update(paymentRef, { status: "void", voidReason: reason, voidedAt: FieldValue.serverTimestamp(), voidedBy: actor });
-    tx.update(ref, {
-      amountPaid,
-      balanceDue: invoice.status === "issued" ? invoice.totals.grandTotal - amountPaid : 0,
-      paymentStatus: paymentStatus(invoice.totals.grandTotal, amountPaid)
-    });
+    tx.update(ref, { amountPaid, ...balanceFields({ ...invoice, amountPaid }) });
     if (customer?.exists) tx.update(customerRef, { totalPaid: FieldValue.increment(-payment.amount) });
     tx.set(auditRef(), auditEntry(actor, "payment.void", "invoice", payment.invoiceId, { paymentId, amount: payment.amount, reason }));
   });
@@ -488,6 +492,8 @@ function invoiceView(doc) {
     ...data,
     issuedAt: iso(data.issuedAt),
     cancelledAt: iso(data.cancelledAt),
+    lastCorrectedAt: iso(data.lastCorrectedAt),
+    adjustments: (data.adjustments || []).map(entry => ({ ...entry, at: iso(entry.at) })),
     share: {
       ...(data.share || { status: "ready", events: [] }),
       events: (data.share?.events || []).map(event => ({ ...event, at: iso(event.at) }))
@@ -496,13 +502,18 @@ function invoiceView(doc) {
 }
 
 export async function getInvoice(id) {
-  const [snap, paymentSnap] = await Promise.all([
+  const [snap, paymentSnap, records] = await Promise.all([
     invoices().doc(id).get(),
-    payments().where("invoiceId", "==", id).get()
+    payments().where("invoiceId", "==", id).get(),
+    invoiceRecords(id)
   ]);
   if (!snap.exists) throw notFound("Invoice not found.");
+  const view = invoiceView(snap);
   return {
-    ...invoiceView(snap),
+    ...view,
+    // Original total, notes, payments, refunds and what is owed either way.
+    balance: invoiceBalance(view),
+    ...records,
     payments: paymentSnap.docs
       .map(doc => ({ id: doc.id, ...doc.data(), recordedAt: iso(doc.get("recordedAt")), voidedAt: iso(doc.get("voidedAt")) }))
       .sort((a, b) => String(a.recordedAt).localeCompare(String(b.recordedAt)))

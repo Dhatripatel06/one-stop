@@ -141,7 +141,9 @@ export function assertAvailable(entries) {
   }
 }
 
-export function reserveInTx(tx, entries, order, actor) {
+// `reason` / `link` are optional: invoice corrections pass their own wording
+// and the invoice they belong to; order confirmation uses the defaults.
+export function reserveInTx(tx, entries, order, actor, reason, link = {}) {
   for (const { ref, data, qty } of entries) {
     if (!data.trackStock) continue;
     const reservedBefore = data.reservedQty || 0;
@@ -149,13 +151,14 @@ export function reserveInTx(tx, entries, order, actor) {
     tx.update(ref, { reservedQty: reservedAfter, updatedAt: FieldValue.serverTimestamp() });
     tx.set(movements().doc(), movementDoc(data, ref.id, {
       type: "reserve", qtyChange: 0, stockBefore: data.stockQty || 0, stockAfter: data.stockQty || 0,
-      reservedBefore, reservedAfter, reason: `Order ${order.orderNo} confirmed`, orderId: order.id, orderNo: order.orderNo, actor
+      reservedBefore, reservedAfter, reason: reason || `Order ${order.orderNo} confirmed`, orderId: order.id, orderNo: order.orderNo,
+      invoiceId: link.invoiceId, invoiceNo: link.invoiceNo, actor
     }));
     data.reservedQty = reservedAfter;
   }
 }
 
-export function releaseInTx(tx, entries, order, actor, reason) {
+export function releaseInTx(tx, entries, order, actor, reason, link = {}) {
   for (const { ref, data, reserved } of entries) {
     if (!reserved) continue;
     const reservedBefore = data.reservedQty || 0;
@@ -163,7 +166,8 @@ export function releaseInTx(tx, entries, order, actor, reason) {
     tx.update(ref, { reservedQty: reservedAfter, updatedAt: FieldValue.serverTimestamp() });
     tx.set(movements().doc(), movementDoc(data, ref.id, {
       type: "release", qtyChange: 0, stockBefore: data.stockQty || 0, stockAfter: data.stockQty || 0,
-      reservedBefore, reservedAfter, reason: reason || `Order ${order.orderNo} cancelled`, orderId: order.id, orderNo: order.orderNo, actor
+      reservedBefore, reservedAfter, reason: reason || `Order ${order.orderNo} cancelled`, orderId: order.id, orderNo: order.orderNo,
+      invoiceId: link.invoiceId, invoiceNo: link.invoiceNo, actor
     }));
     data.reservedQty = reservedAfter;
   }
@@ -228,6 +232,51 @@ export function restoreSaleInTx(tx, entries, invoice, actor, reason) {
     }));
     data.stockQty = stockAfter;
   }
+}
+
+/* ---------------------------------------------------------
+   INVOICE CORRECTIONS (called inside the correction transactions)
+   Goods already handed over (dispatched orders, offline sales):
+     - added quantity is deducted now ("correction_deduct")
+     - removed quantity is NOT put back automatically. A stock-return
+       record waits until the goods are actually received; only then, and
+       only if they are sellable, is stock restored ("return_restock").
+   `ref` = { invoiceId, invoiceNo, orderId, orderNo, reason }.
+--------------------------------------------------------- */
+
+export function deductForCorrectionInTx(tx, entries, ref, actor) {
+  const deducted = [];
+  for (const { ref: productRef, data, qty } of entries) {
+    if (!data.trackStock || qty <= 0) continue;
+    const stockBefore = data.stockQty || 0;
+    const reserved = data.reservedQty || 0;
+    const stockAfter = stockBefore - qty;
+    if (stockAfter < reserved) throw conflict(`Not enough stock for ${data.sku}: ${Math.max(0, stockBefore - reserved)} available.`);
+    tx.update(productRef, { stockQty: stockAfter, updatedAt: FieldValue.serverTimestamp() });
+    tx.set(movements().doc(), movementDoc(data, productRef.id, {
+      type: "correction_deduct", qtyChange: -qty, stockBefore, stockAfter,
+      reservedBefore: reserved, reservedAfter: reserved,
+      reason: ref.reason, orderId: ref.orderId, orderNo: ref.orderNo, invoiceId: ref.invoiceId, invoiceNo: ref.invoiceNo, actor
+    }));
+    data.stockQty = stockAfter;
+    deducted.push({ productId: productRef.id, sku: data.sku, qty });
+  }
+  return deducted;
+}
+
+// Confirmed receipt of returned goods. `restock` false records the return
+// (damaged / not sellable) without changing sellable stock.
+export function receiveReturnInTx(tx, productRef, data, qty, { restock }, ref, actor) {
+  const stockBefore = data.stockQty || 0;
+  const reserved = data.reservedQty || 0;
+  const stockAfter = restock ? stockBefore + qty : stockBefore;
+  if (restock) tx.update(productRef, { stockQty: stockAfter, updatedAt: FieldValue.serverTimestamp() });
+  tx.set(movements().doc(), movementDoc(data, productRef.id, {
+    type: restock ? "return_restock" : "return_damaged", qtyChange: stockAfter - stockBefore, stockBefore, stockAfter,
+    reservedBefore: reserved, reservedAfter: reserved,
+    reason: ref.reason, orderId: ref.orderId, orderNo: ref.orderNo, invoiceId: ref.invoiceId, invoiceNo: ref.invoiceNo, actor
+  }));
+  data.stockQty = stockAfter;
 }
 
 /* ---------------------------------------------------------

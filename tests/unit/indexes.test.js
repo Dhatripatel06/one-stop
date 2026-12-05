@@ -20,7 +20,9 @@ const REQUIRED = [
   ["inventoryMovements", ["productId ASCENDING", "at DESCENDING"]],
   // dashboard.js sum() aggregations: the summed field must be in the index
   ["invoices", ["status ASCENDING", "issuedAt ASCENDING", "totals.grandTotal ASCENDING"]],
-  ["invoices", ["paymentStatus ASCENDING", "status ASCENDING", "balanceDue ASCENDING"]]
+  ["invoices", ["paymentStatus ASCENDING", "status ASCENDING", "balanceDue ASCENDING"]],
+  // dashboard.js: credit / debit notes in the sales period
+  ["adjustmentNotes", ["issuedAt ASCENDING", "signedTotal ASCENDING"]]
 ];
 
 test("firestore.indexes.json declares an index for every compound query", () => {

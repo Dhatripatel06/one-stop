@@ -245,3 +245,48 @@ export function amountInWords(paise) {
   if (fraction) words += ` and ${twoDigits(fraction)} Paise`;
   return `${words} Only`;
 }
+
+/* ---------------------------------------------------------
+   INVOICE RECONCILIATION (after credit / debit notes and refunds)
+   The issued invoice keeps its original totals. Corrections are separate
+   credit notes (reduce what is owed) and debit notes (increase it). Money
+   back to the customer is counted only once a refund is recorded as
+   completed — a correction alone never means money was returned.
+     netTotal   = original grand total − credit notes + debit notes
+     netPaid    = payments received − refunds completed
+     balanceDue = what the customer still owes
+     refundDue  = what is owed back to the customer (not yet refunded)
+   Invoices without corrections or refunds give exactly the old figures.
+--------------------------------------------------------- */
+
+export function invoiceBalance(invoice = {}) {
+  const originalTotal = invoice.totals?.grandTotal ?? 0;
+  const creditTotal = invoice.creditTotal || 0;
+  const debitTotal = invoice.debitTotal || 0;
+  const netTotal = originalTotal - creditTotal + debitTotal;
+  const amountPaid = invoice.amountPaid || 0;
+  const refunded = invoice.refundedAmount || 0;
+  const refundPending = invoice.refundPending || 0;
+  const netPaid = amountPaid - refunded;
+  const cancelled = invoice.status === "cancelled";
+  const balanceDue = cancelled ? 0 : Math.max(0, netTotal - netPaid);
+  const refundDue = cancelled ? 0 : Math.max(0, netPaid - netTotal);
+  const refundAvailable = Math.max(0, refundDue - refundPending);
+  let status;
+  if (balanceDue === 0 && (netPaid > 0 || amountPaid > 0)) status = "paid";
+  else if (netPaid > 0) status = "partial";
+  else status = "unpaid";
+  return {
+    originalTotal, creditTotal, debitTotal, netTotal,
+    adjustment: debitTotal - creditTotal,
+    amountPaid, refunded, refundPending, netPaid,
+    balanceDue, refundDue, refundAvailable,
+    paymentStatus: status
+  };
+}
+
+// The stored summary fields an invoice carries after any money movement.
+export function balanceFields(invoice) {
+  const b = invoiceBalance(invoice);
+  return { netTotal: b.netTotal, balanceDue: b.balanceDue, refundDue: b.refundDue, paymentStatus: b.paymentStatus };
+}

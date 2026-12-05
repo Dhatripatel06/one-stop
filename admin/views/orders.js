@@ -9,6 +9,7 @@ import {
 import { GST_RATES, INDIAN_STATES, stateName } from "../../shared/pricing.js";
 import { ORDER_STATUSES, ORDER_TRANSITIONS } from "../../shared/constants.js";
 import { invoiceHtml } from "./invoices.js";
+import { openCorrectionModal } from "./corrections.js";
 
 export async function render(el, ctx) {
   const [id] = ctx.params;
@@ -368,7 +369,7 @@ async function renderDetail(el, ctx, id) {
             <thead><tr><th>Product</th><th class="right">Qty</th><th class="right">Unit price</th><th class="right">Discount</th>${order.taxSnapshot?.mode === "gst" ? '<th class="right">GST</th>' : ""}<th class="right">Total</th><th>Stock</th></tr></thead>
             <tbody>${order.items.map(i => `
               <tr>
-                <td class="cell-main"><div class="cell-product"><img class="thumb" src="${esc(i.image || "/images/placeholder.svg")}" alt=""><div><span class="name">${esc(i.name)}</span><div class="muted small">${esc(i.sku)}${i.priceSource === "admin" ? " · custom price" : ""}</div></div></div></td>
+                <td class="cell-main"><div class="cell-product"><img class="thumb" src="${esc(i.image || "/images/placeholder.svg")}" alt=""><div><span class="name">${esc(i.name)}</span>${i.cancelledByCorrection ? ' <span class="badge red">Cancelled by correction</span>' : i.addedByCorrection ? ' <span class="badge blue">Added by correction</span>' : ""}<div class="muted small">${esc(i.sku)}${i.priceSource === "admin" ? " · custom price" : ""}</div></div></div></td>
                 <td data-label="Qty" class="right num">${i.qty} ${esc(i.unit || "")}</td>
                 <td data-label="Unit price" class="right num">${i.unitPrice === null ? '<span class="badge amber">Not set</span>' : money(i.unitPrice)}</td>
                 <td data-label="Discount" class="right num">${i.discount ? `-${money(i.discount)}` : "—"}</td>
@@ -391,7 +392,15 @@ async function renderDetail(el, ctx, id) {
         <section class="card card-pad">
           <h2>Invoice</h2>
           ${activeInvoice
-            ? `<p style="margin-top:0">Invoice <strong>${esc(activeInvoice.invoiceNo)}</strong> issued ${date(activeInvoice.issuedAt)}.</p><a class="btn btn-primary" href="#/invoices/${esc(activeInvoice.id)}">Open invoice & share</a>`
+            ? `<p style="margin-top:0">Invoice <strong>${esc(activeInvoice.invoiceNo)}</strong> issued ${date(activeInvoice.issuedAt)}.</p>
+               ${activeInvoice.amountPaid > 0 || activeInvoice.correctionVersion ? `<dl class="totals" style="margin-bottom:12px;max-width:360px">
+                 <div><dt>Original invoice amount</dt><dd>${money(activeInvoice.grandTotal)}</dd></div>
+                 ${activeInvoice.netTotal !== activeInvoice.grandTotal ? `<div><dt>Adjustment (credit / debit notes)</dt><dd>${activeInvoice.netTotal > activeInvoice.grandTotal ? "+" : "−"}${money(Math.abs(activeInvoice.netTotal - activeInvoice.grandTotal))}</dd></div><div class="grand"><dt>Corrected total</dt><dd>${money(activeInvoice.netTotal)}</dd></div>` : ""}
+                 <div><dt>Paid</dt><dd>${money(activeInvoice.amountPaid)}</dd></div>
+                 ${activeInvoice.refundDue ? `<div><dt><strong>Refund due</strong></dt><dd><strong>${money(activeInvoice.refundDue)}</strong></dd></div>` : `<div><dt><strong>Balance due</strong></dt><dd><strong>${money(activeInvoice.balanceDue)}</strong></dd></div>`}
+               </dl>${activeInvoice.correctionVersion ? `<p class="small muted">${activeInvoice.correctionVersion} correction${activeInvoice.correctionVersion > 1 ? "s" : ""} — see Correction history on the invoice.</p>` : ""}` : ""}
+               <div style="display:flex;gap:8px;flex-wrap:wrap"><a class="btn btn-primary" href="#/invoices/${esc(activeInvoice.id)}">Open invoice & share</a>
+               ${ctx.admin?.role === "owner" && (activeInvoice.amountPaid > 0 || activeInvoice.correctionVersion) ? '<button class="btn btn-outline" type="button" id="correct-invoice">Correct invoice</button>' : ""}</div>`
             : ["confirmed", "processing", "dispatched", "completed"].includes(order.status)
               ? `<p style="margin-top:0" class="muted">No invoice yet. Preview it first; the invoice number is assigned when you issue it.</p><button class="btn btn-primary" type="button" id="preview-invoice">Preview & issue invoice</button>`
               : `<p class="muted" style="margin:0">${pending ? "Confirm the order to issue an invoice. A pending order is a quotation, not an invoice." : "This order cannot be invoiced."}</p>`}
@@ -530,6 +539,16 @@ async function renderDetail(el, ctx, id) {
 
   /* ---- invoice preview & issue ---- */
   el.querySelector("#preview-invoice")?.addEventListener("click", () => openInvoicePreview(order, ctx));
+
+  /* ---- post-payment correction (credit / debit notes) ---- */
+  el.querySelector("#correct-invoice")?.addEventListener("click", async e => {
+    setBusy(e.currentTarget, true);
+    try {
+      const inv = await api.get(`/admin/invoices/${encodeURIComponent(activeInvoice.id)}`);
+      await openCorrectionModal(inv, ctx, reload);
+    } catch (error) { toastError(error); }
+    setBusy(e.currentTarget, false);
+  });
 
   /* ---- delete ---- */
   el.querySelector("#delete-order-btn")?.addEventListener("click", async () => {

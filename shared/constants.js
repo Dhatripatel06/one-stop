@@ -46,8 +46,39 @@ export const MOVEMENT_TYPES = {
   release: "Reservation released",
   deduct: "Dispatched (deducted)",
   sale: "Offline sale (deducted)",
-  sale_reversal: "Offline sale cancelled (restored)"
+  sale_reversal: "Offline sale cancelled (restored)",
+  correction_deduct: "Invoice correction (deducted)",
+  return_restock: "Customer return restocked",
+  return_damaged: "Customer return (not restocked)"
 };
+
+// Credit / debit notes issued against an invoice (GST Section 34).
+export const NOTE_TYPES = {
+  credit: "Credit Note",
+  debit: "Debit Note"
+};
+
+export const REFUND_STATUSES = {
+  pending: "Refund due — not yet paid",
+  completed: "Refunded",
+  cancelled: "Refund cancelled"
+};
+
+export const STOCK_RETURN_STATUSES = {
+  awaiting: "Awaiting return",
+  restocked: "Returned — restocked",
+  damaged: "Returned — not sellable",
+  not_returned: "Not returned"
+};
+
+// GST: a credit note for an invoice must be issued by 30 November after the
+// end of the financial year of that invoice (CGST Act s.34(2)). "2026-27" ->
+// last valid moment is 30 Nov 2027, 23:59:59 IST.
+export function creditNoteDeadline(fy) {
+  const match = /^(\d{4})-\d{2}$/.exec(String(fy || ""));
+  if (!match) return null;
+  return new Date(`${Number(match[1]) + 1}-11-30T23:59:59.999+05:30`);
+}
 
 export const PAYMENT_METHODS = {
   cash: "Cash",
