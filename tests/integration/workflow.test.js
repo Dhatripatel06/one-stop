@@ -207,7 +207,7 @@ describe("customer orders", () => {
       assert.equal(res.status, 400, `qty ${qty}`);
     }
     // IT_001 has minQty: 2, price ₹250; ordering 1 with IT_002 meets minOrderValue while testing qty < minQty
-    const belowMin = await anon.post("/orders", { customer: customer(), items: [{ sku: "IT_001", qty: 1 }, { sku: ids.p2sku, qty: 1 }] });
+    const belowMin = await anon.post("/orders", { customer: customer("9000000003"), items: [{ sku: "IT_001", qty: 1 }, { sku: ids.p2sku, qty: 1 }] });
     assert.equal(belowMin.status, 200, JSON.stringify(belowMin.data));
   });
 
